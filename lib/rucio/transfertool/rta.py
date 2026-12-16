@@ -36,6 +36,7 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from rucio.common.constants import RseAttr
@@ -55,7 +56,7 @@ from rucio.transfertool.rta_bus import (
 from rucio.transfertool.transfertool import Transfertool, TransferToolBuilder
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from rucio.common.types import LoggerFunction
     from rucio.core.request import DirectTransfer
@@ -156,6 +157,48 @@ def _stamp(moment: datetime.datetime) -> str:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=datetime.timezone.utc)
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _as_utc(value: Any) -> datetime.datetime | None:
+    """Return ``value`` as an aware UTC datetime, or None when it is not a datetime.
+
+    The requests table stores naive UTC. A naive value is treated as UTC.
+    """
+    if not isinstance(value, datetime.datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc)
+
+
+def _submission_time(requests: Mapping[str, Any]) -> datetime.datetime | None:
+    """Return the latest ``submitted_at`` in ``requests``, or None when the age is unknown.
+
+    The poller passes ``{request_id: request}`` from the requests table.
+    ``submitted_at`` is written when the conveyor moves the request to
+    SUBMITTING and again when ``submit`` returns, so it is the time the job
+    was published. ``updated_at`` is not that time: ``touch_transfer`` rewrites
+    it on every poll of a SUBMITTED request, and the poller does that after
+    each ``bulk_query``. ``created_at`` is when the request was queued, which
+    can be long before the job was published.
+
+    Every request in the group has to carry a datetime. One missing or
+    unusable value makes the age unknown, and the latest value is the age
+    when they all parse, so a younger sibling is not marked lost with an
+    older one.
+    """
+    if not requests:
+        return None
+    latest: datetime.datetime | None = None
+    for request in requests.values():
+        if not isinstance(request, Mapping):
+            return None
+        moment = _as_utc(request.get("submitted_at"))
+        if moment is None:
+            return None
+        if latest is None or moment > latest:
+            latest = moment
+    return latest
 
 
 def _job_priority(priority: int | None) -> int:
@@ -518,6 +561,58 @@ class RTATransfertool(Transfertool):
             self.logger(logging.INFO, "RTA job %s was already published", job["transfer_id"])
         return str(job["transfer_id"])
 
+    def _jobs_max_age(self) -> datetime.timedelta | None:
+        """Return ``[rta] jobs_max_age``, or None when the configuration cannot be read.
+
+        None tells the caller to leave the job submitted. An unreadable window
+        must not mark every missing record lost.
+        """
+        try:
+            seconds = RTAConfig.from_config().jobs_max_age
+        except RTABusError as error:
+            self.logger(
+                logging.WARNING,
+                "RTA jobs_max_age cannot be read (%s); a missing rta_state record stays submitted",
+                error,
+            )
+            return None
+        return datetime.timedelta(seconds=seconds)
+
+    def _response_for_missing_state(
+        self,
+        transfer_id: str,
+        requests: Mapping[str, Any],
+        jobs_window: "Callable[[], datetime.timedelta | None]",
+    ) -> dict[str, Any] | None:
+        """Return None when a missing ``rta_state`` record is older than the stream MaxAge.
+
+        ``jobs_window`` is a zero-argument callable that returns the configured
+        window. It is called only after a submission time is found, so a poll
+        of requests with no ``submitted_at`` does not read configuration.
+
+        :param transfer_id: External id, which is the ``rta_state`` key.
+        :param requests: ``{request_id: request}`` for that external id.
+        :param jobs_window: Callable returning the MaxAge, or None when it is unreadable.
+        :returns: ``None`` when the job is older than the window, otherwise ``{}``.
+        """
+        submitted = _submission_time(requests)
+        if submitted is None:
+            return {}
+        max_age = jobs_window()
+        if max_age is None:
+            return {}
+        age = datetime.datetime.now(datetime.timezone.utc) - submitted
+        if age > max_age:
+            self.logger(
+                logging.INFO,
+                "RTA transfer %s has no rta_state record and submitted_at %s is older than jobs_max_age (%s seconds)",
+                transfer_id,
+                _stamp(submitted),
+                int(max_age.total_seconds()),
+            )
+            return None
+        return {}
+
     def bulk_query(
         self,
         requests_by_eid: "Mapping[str, Mapping[str, Any]]",
@@ -526,35 +621,59 @@ class RTATransfertool(Transfertool):
         """
         Read ``rta_state`` for each transfer id.
 
-        The agent writes ``rta_state`` only after it claims the job. A missing
-        key usually means the message is still waiting on ``RTA_JOBS``. The
-        bus helper has no cheap way to ask whether that message is still in
-        the stream, so a missing key is treated the same as a stored
-        non-terminal value: ``{}``. The poller leaves ``{}`` as ``SUBMITTED``.
-        Returning ``None`` would call ``mark_transfer_lost`` on the first poll,
-        and the finisher would resubmit a new id while the original job is
-        still queued.
+        The agent writes ``rta_state`` only after it claims the job, and
+        ``RTA_JOBS`` drops a message after its MaxAge. A missing key on a job
+        younger than ``[rta] jobs_max_age`` (default 1 day) is still queued:
+        this returns ``{}`` and the poller leaves the request ``SUBMITTED``.
+        A missing key older than that window returns ``None``. The poller
+        treats ``None`` as lost and calls ``mark_transfer_lost``, and the
+        finisher retries a LOST request while ``retry_count`` is below 3.
 
-        Terminal ``DONE`` / ``FAILED`` / ``CANCELED`` updates arrive on the
-        results stream, not through this poll. ``CANCELED`` must not be mapped
-        to ``FAILED`` here.
+        The age is ``submitted_at`` on the request dicts in
+        ``requests_by_eid``. That column is set when the job is submitted.
+        ``updated_at`` is the last poll, because the poller calls
+        ``touch_transfer`` for every SUBMITTED request it queries, so a lost
+        job would stay younger than the window forever. ``created_at`` is
+        when the request was queued, which can be days before it was
+        published. A missing or unusable ``submitted_at``, or an unreadable
+        ``jobs_max_age``, returns ``{}`` so the job is not marked lost. A job
+        exactly ``jobs_max_age`` old is not older than the window, so it stays
+        submitted: the stream keeps a message until its age exceeds MaxAge.
+
+        A stored object, a read error, and a malformed value are unchanged.
+        A JSON object returns ``{}``. A failed read or a value that is not a
+        JSON object returns the exception. Terminal ``DONE`` / ``FAILED`` /
+        ``CANCELED`` updates arrive on the results stream, not through this
+        poll. ``CANCELED`` must not be mapped to ``FAILED`` here.
 
         :param requests_by_eid: ``{external_id: {request_id: request}}``.
+            Each request may carry ``submitted_at`` from the requests table.
         :param timeout: Seconds to wait for each KV read.
-        :returns: ``{}`` when the key is absent or holds a non-terminal object,
-            or the exception when the read fails.
+        :returns: ``{}`` when the key is absent and the job is not older than
+            ``jobs_max_age``, ``None`` when it is absent and older, ``{}`` for
+            a stored object, or the exception when the read fails.
         """
         limit = None if timeout is None else float(timeout)
         bus = self._bus_or_default()
         responses: dict[str, Any] = {}
-        for transfer_id in requests_by_eid:
+        window: datetime.timedelta | None = None
+        window_known = False
+
+        def jobs_window() -> datetime.timedelta | None:
+            nonlocal window, window_known
+            if not window_known:
+                window = self._jobs_max_age()
+                window_known = True
+            return window
+
+        for transfer_id, requests in requests_by_eid.items():
             try:
                 payload = bus.kv_get_state(transfer_id, timeout=limit)
             except RTABusError as error:
                 responses[transfer_id] = error
                 continue
             if payload is None:
-                responses[transfer_id] = {}
+                responses[transfer_id] = self._response_for_missing_state(transfer_id, requests, jobs_window)
                 continue
             try:
                 document = json.loads(payload)

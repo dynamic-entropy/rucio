@@ -17,6 +17,8 @@
 The NATS bus is mocked. Job bytes are checked against the vendored v1 schema.
 """
 
+import configparser
+import datetime
 import json
 import logging
 from pathlib import Path
@@ -32,7 +34,7 @@ from rucio.core.request import DirectTransfer, RequestSource, RequestWithSources
 from rucio.core.rse import RseData
 from rucio.db.sqla.constants import RequestType, RSEType
 from rucio.transfertool.rta import RTATransfertool, lane_for
-from rucio.transfertool.rta_bus import RTAConfig, job_message_id, validate_cancel, validate_job
+from rucio.transfertool.rta_bus import RTABusError, RTAConfig, job_message_id, validate_cancel, validate_job
 from rucio.transfertool.transfertool import TransferToolBuilder
 
 _SCHEMA = Path(__file__).resolve().parents[3] / "lib" / "rucio" / "transfertool" / "rta_schemas" / "v1"
@@ -373,6 +375,44 @@ def test_token_mint_failure_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
     bus.publish_job.assert_not_called()
 
 
+def _ago(**delta: float) -> datetime.datetime:
+    """Naive UTC timestamp, matching the requests table, this far before now."""
+    moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(**delta)
+    return moment.replace(tzinfo=None)
+
+
+def _requests(submitted_at: Any) -> dict[str, dict[str, Any]]:
+    """One poller group: external id to request id to the request row."""
+    return {"transfer-1": {"req-1": {"state": "S", "submitted_at": submitted_at}}}
+
+
+def _tool_with_window(monkeypatch: pytest.MonkeyPatch, jobs_max_age: Optional[int]) -> tuple[RTATransfertool, MagicMock]:
+    """A tool whose bus returns no rta_state record, and a fixed jobs_max_age.
+
+    ``jobs_max_age`` None makes ``from_config`` raise, which must not mark the job lost.
+    """
+    if jobs_max_age is None:
+        def fail() -> RTAConfig:
+            raise RTABusError("configuration has no [rta] section")
+
+        monkeypatch.setattr("rucio.transfertool.rta.RTAConfig.from_config", fail)
+    else:
+        parser = configparser.ConfigParser()
+        parser.read_dict({
+            "rta": {
+                "nats_servers": "nats://127.0.0.1:4222",
+                "jobs_max_age": str(jobs_max_age),
+            }
+        })
+        monkeypatch.setattr(
+            "rucio.transfertool.rta.RTAConfig.from_config",
+            lambda: RTAConfig.from_parser(parser),
+        )
+    bus = MagicMock()
+    bus.kv_get_state.return_value = None
+    return RTATransfertool(external_host="rta://prod", bus=bus), bus
+
+
 def test_bulk_query_reads_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """A stored non-terminal value is an empty report, which the poller leaves submitted."""
     bus = MagicMock()
@@ -390,13 +430,117 @@ def test_bulk_query_reads_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_missing_rta_state_stays_submitted() -> None:
-    """A missing rta_state key is not LOST. The poller treats {} as still SUBMITTED."""
+    """A missing rta_state key with no submitted_at is not LOST.
+
+    The poller treats {} as still SUBMITTED. The age cannot be read, so the
+    job is not marked lost.
+    """
     bus = MagicMock()
     bus.kv_get_state.return_value = None
     tool = RTATransfertool(external_host="rta://prod", bus=bus)
     result = tool.bulk_query({"queued": {"req-1": {"state": "S"}}})
     assert result["queued"] == {}
     assert result["queued"] is not None
+
+
+def test_missing_state_younger_than_max_age_stays_submitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing rta_state record younger than the default one-day window stays submitted."""
+    tool, _bus = _tool_with_window(monkeypatch, 86400)
+    result = tool.bulk_query(_requests(_ago(hours=23)))
+    assert result["transfer-1"] == {}
+
+
+def test_missing_state_older_than_max_age_is_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing rta_state record older than jobs_max_age is None, which the poller marks LOST."""
+    tool, _bus = _tool_with_window(monkeypatch, 86400)
+    result = tool.bulk_query(_requests(_ago(days=1, minutes=5)))
+    assert result["transfer-1"] is None
+
+
+def test_stored_state_ignores_submission_age() -> None:
+    """A present record stays an empty report even when submitted_at is older than the window."""
+    bus = MagicMock()
+    bus.kv_get_state.return_value = (
+        b'{"agent_id":"rta-1","lane":"normal","state":"active","attempt":1,"updated_at":"2026-11-27T09:00:00Z"}'
+    )
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    result = tool.bulk_query(_requests(_ago(days=3)))
+    assert result["transfer-1"] == {}
+    assert result["transfer-1"] is not None
+
+
+def test_missing_state_respects_configured_jobs_max_age(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[rta] jobs_max_age replaces the one-day default."""
+    tool, _bus = _tool_with_window(monkeypatch, 3600)
+    assert tool.bulk_query(_requests(_ago(minutes=30)))["transfer-1"] == {}
+    assert tool.bulk_query(_requests(_ago(hours=2)))["transfer-1"] is None
+
+
+def test_unknown_submission_age_is_not_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """updated_at, created_at, and a non-datetime submitted_at do not mark the job lost.
+
+    The poller touches updated_at on every SUBMITTED poll, so that column stays
+    young for a job whose message is already gone. A sibling request with no
+    submitted_at makes the whole transfer's age unknown.
+    """
+    tool, _bus = _tool_with_window(monkeypatch, 86400)
+    old = _ago(days=3)
+    young = _ago(hours=1)
+    missing_submission = tool.bulk_query({
+        "transfer-1": {"req-1": {"state": "S", "updated_at": old, "created_at": old}},
+    })
+    assert missing_submission["transfer-1"] == {}
+    not_a_datetime = tool.bulk_query(_requests("2026-01-01T00:00:00Z"))
+    assert not_a_datetime["transfer-1"] == {}
+    sibling = tool.bulk_query({
+        "transfer-1": {
+            "old": {"submitted_at": old},
+            "unknown": {"submitted_at": None, "updated_at": old},
+        }
+    })
+    assert sibling["transfer-1"] == {}
+    still_queued = tool.bulk_query({
+        "transfer-1": {
+            "old": {"submitted_at": old},
+            "young": {"submitted_at": young},
+        }
+    })
+    assert still_queued["transfer-1"] == {}
+
+
+def test_unreadable_jobs_max_age_does_not_mark_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A configuration that cannot be read leaves an old missing record submitted."""
+    tool, _bus = _tool_with_window(monkeypatch, None)
+    result = tool.bulk_query(_requests(_ago(days=3)))
+    assert result["transfer-1"] == {}
+
+
+def test_read_errors_ignore_submission_age(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed or malformed read stays an exception when the job is older than the window."""
+    monkeypatch.setattr(
+        "rucio.transfertool.rta.RTAConfig.from_config",
+        lambda: RTAConfig(nats_servers=["nats://127.0.0.1:4222"], jobs_max_age=86400),
+    )
+    bus = MagicMock()
+
+    def read(transfer_id: str, timeout: Optional[float] = None) -> Optional[bytes]:
+        del timeout
+        if transfer_id == "down":
+            raise RTABusError("kv down")
+        if transfer_id == "bad-json":
+            return b"["
+        if transfer_id == "not-object":
+            return b"1"
+        return None
+
+    bus.kv_get_state.side_effect = read
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    old = {"req-1": {"submitted_at": _ago(days=3)}}
+    result = tool.bulk_query({"down": old, "bad-json": old, "not-object": old, "missing": old})
+    assert isinstance(result["down"], RTABusError)
+    assert isinstance(result["bad-json"], json.JSONDecodeError)
+    assert isinstance(result["not-object"], RTABusError)
+    assert result["missing"] is None
 
 
 def test_cancel_puts_a_valid_tombstone() -> None:

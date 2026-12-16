@@ -248,5 +248,10 @@ admin_issuer = wlcg
 # lane_by_activity: JSON object of activity name to high, normal, or low. Overrides the priority lane.
 #   Example: {"Express": "high", "User Subscriptions": "low"}
 #   The bus stores the string and does not route with it.
+# jobs_max_age: seconds to leave a SUBMITTED job submitted when its rta_state record is missing.
+#   The agent writes rta_state only after it claims the job, and RTA_JOBS drops the message
+#   after MaxAge, so a missing record younger than this is still queued. Older than this,
+#   bulk_query reports the transfer lost and the poller marks it LOST. Set this to the
+#   stream MaxAge. The age is the request submitted_at, not updated_at. Default: 86400 (1 day).
 [rta]
 nats_servers = nats://127.0.0.1:4222

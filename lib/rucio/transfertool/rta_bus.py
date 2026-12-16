@@ -92,6 +92,8 @@ DEFAULT_RESULT_BATCH = 100
 DEFAULT_TOKEN_MIN_VALID = 3900
 DEFAULT_ACK_WAIT = 120.0
 DEFAULT_CLUSTER_NAME = "rta"
+# One day. Keep this equal to the RTA_JOBS stream MaxAge.
+DEFAULT_JOBS_MAX_AGE = 86400
 
 # Keys read from the [rta] section. etc/rucio.cfg.template documents each one.
 RTA_CONFIG_KEYS: tuple[str, ...] = (
@@ -109,6 +111,7 @@ RTA_CONFIG_KEYS: tuple[str, ...] = (
     "token_min_valid",
     "lane_by_priority",
     "lane_by_activity",
+    "jobs_max_age",
 )
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -378,9 +381,9 @@ class RTAConfig:
     """Connection settings for the RTA NATS bus.
 
     ``nats_servers`` is required. The remaining fields have defaults.
-    ``lane_by_priority``, ``lane_by_activity``, and ``token_min_valid`` are
-    stored for the transfer tool and the token handler; the bus does not
-    route or mint tokens with them.
+    ``lane_by_priority``, ``lane_by_activity``, ``token_min_valid``, and
+    ``jobs_max_age`` are stored for the transfer tool and the token handler.
+    The bus does not route, mint tokens, or decide that a job is lost.
 
     :param nats_servers: NATS URLs, for example ``nats://127.0.0.1:4222``.
         ``tls://`` turns on TLS. Put credentials in ``nats_creds``, not in the URL.
@@ -397,6 +400,9 @@ class RTAConfig:
     :param token_min_valid: Seconds of token lifetime the responder should require.
     :param lane_by_priority: Reserved lane map. Not used for routing here.
     :param lane_by_activity: Reserved lane map. Not used for routing here.
+    :param jobs_max_age: Seconds a missing ``rta_state`` record is left
+        submitted. Match the ``RTA_JOBS`` stream MaxAge. Default: 86400 (1 day).
+        The transfer tool reads this. The bus does not.
     """
 
     nats_servers: list[str]
@@ -413,6 +419,7 @@ class RTAConfig:
     token_min_valid: int = DEFAULT_TOKEN_MIN_VALID
     lane_by_priority: Optional[str] = None
     lane_by_activity: Optional[str] = None
+    jobs_max_age: int = DEFAULT_JOBS_MAX_AGE
 
     def __post_init__(self) -> None:
         """Reject a configuration that cannot be used to connect."""
@@ -438,6 +445,8 @@ class RTAConfig:
             raise RTABusError("[rta] result_batch must be at least 1")
         if self.token_min_valid < 1:
             raise RTABusError("[rta] token_min_valid must be at least 1")
+        if self.jobs_max_age <= 0:
+            raise RTABusError("[rta] jobs_max_age must be a positive integer")
 
     @classmethod
     def from_parser(cls, parser: configparser.ConfigParser) -> "RTAConfig":
@@ -469,6 +478,7 @@ class RTAConfig:
             token_min_valid=_optional_int(parser, "token_min_valid", DEFAULT_TOKEN_MIN_VALID),
             lane_by_priority=_optional(parser, "lane_by_priority"),
             lane_by_activity=_optional(parser, "lane_by_activity"),
+            jobs_max_age=_optional_int(parser, "jobs_max_age", DEFAULT_JOBS_MAX_AGE),
         )
 
     @classmethod

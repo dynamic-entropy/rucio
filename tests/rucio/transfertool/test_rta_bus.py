@@ -180,6 +180,7 @@ def test_config_from_parser_reads_rta_keys() -> None:
             "token_min_valid": "3900",
             "lane_by_priority": "1:high",
             "lane_by_activity": "User Subscriptions:low",
+            "jobs_max_age": "3600",
         }
     })
     config = RTAConfig.from_parser(parser)
@@ -197,6 +198,7 @@ def test_config_from_parser_reads_rta_keys() -> None:
     assert config.token_min_valid == 3900
     assert config.lane_by_priority == "1:high"
     assert config.lane_by_activity == "User Subscriptions:low"
+    assert config.jobs_max_age == 3600
 
 
 def test_config_rejects_incomplete_values() -> None:
@@ -207,6 +209,22 @@ def test_config_rejects_incomplete_values() -> None:
         RTAConfig(nats_servers=["nats://127.0.0.1:4222"], tls_cert="/etc/cert.pem")
     parser = configparser.ConfigParser()
     with pytest.raises(RTABusError, match="no \\[rta\\] section"):
+        RTAConfig.from_parser(parser)
+
+
+def test_jobs_max_age_defaults_to_one_day() -> None:
+    """An omitted jobs_max_age matches the RTA_JOBS MaxAge of one day."""
+    parser = configparser.ConfigParser()
+    parser.read_dict({"rta": {"nats_servers": "nats://127.0.0.1:4222"}})
+    assert RTAConfig.from_parser(parser).jobs_max_age == 86400
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "nope", "86400.5"])
+def test_jobs_max_age_rejects_unusable_values(raw: str) -> None:
+    """Zero, negative, and non-integer windows are refused."""
+    parser = configparser.ConfigParser()
+    parser.read_dict({"rta": {"nats_servers": "nats://127.0.0.1:4222", "jobs_max_age": raw}})
+    with pytest.raises(RTABusError, match="jobs_max_age"):
         RTAConfig.from_parser(parser)
 
 

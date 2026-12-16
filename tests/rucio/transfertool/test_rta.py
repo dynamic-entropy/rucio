@@ -457,6 +457,56 @@ def test_missing_state_older_than_max_age_is_lost(monkeypatch: pytest.MonkeyPatc
     assert result["transfer-1"] is None
 
 
+@pytest.mark.parametrize("configured", [None, 3600])
+def test_missing_state_boundary_follows_jobs_max_age(monkeypatch: pytest.MonkeyPatch, configured: Optional[int]) -> None:
+    """Exactly jobs_max_age stays submitted. One second older is lost.
+
+    An omitted ``[rta] jobs_max_age`` is the one-day default (86400s). A set
+    value replaces it. JetStream keeps a message until its age exceeds MaxAge,
+    so a job sitting on the boundary is still queued. The clock is fixed so
+    the comparison does not move while the test runs.
+    """
+    parser = configparser.ConfigParser()
+    section = {"nats_servers": "nats://127.0.0.1:4222"}
+    if configured is not None:
+        section["jobs_max_age"] = str(configured)
+    parser.read_dict({"rta": section})
+    config = RTAConfig.from_parser(parser)
+    window = 86400 if configured is None else configured
+    assert config.jobs_max_age == window
+    monkeypatch.setattr("rucio.transfertool.rta.RTAConfig.from_config", lambda: config)
+
+    fixed = datetime.datetime(2026, 6, 2, 12, 0, tzinfo=datetime.timezone.utc)
+
+    class _Clock(datetime.datetime):
+        """datetime.datetime whose now() is ``fixed``. Instances stay this class."""
+
+        @classmethod
+        def now(cls, tz: Optional[datetime.tzinfo] = None) -> "_Clock":
+            moment = fixed if tz is not None else fixed.replace(tzinfo=None)
+            return cls(
+                moment.year,
+                moment.month,
+                moment.day,
+                moment.hour,
+                moment.minute,
+                moment.second,
+                moment.microsecond,
+                tzinfo=moment.tzinfo,
+            )
+
+    # _as_utc uses isinstance against this module's datetime class. Submitted
+    # values have to be that class, or the age is treated as unknown.
+    monkeypatch.setattr("rucio.transfertool.rta.datetime.datetime", _Clock)
+    bus = MagicMock()
+    bus.kv_get_state.return_value = None
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    exactly = (_Clock.now(datetime.timezone.utc) - datetime.timedelta(seconds=window)).replace(tzinfo=None)
+    one_second_over = exactly - datetime.timedelta(seconds=1)
+    assert tool.bulk_query(_requests(exactly))["transfer-1"] == {}
+    assert tool.bulk_query(_requests(one_second_over))["transfer-1"] is None
+
+
 def test_stored_state_ignores_submission_age() -> None:
     """A present record stays an empty report even when submitted_at is older than the window."""
     bus = MagicMock()

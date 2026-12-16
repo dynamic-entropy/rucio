@@ -41,6 +41,7 @@ from nats.js.api import StorageType
 
 from rucio.transfertool.rta_bus import (
     CANCEL_BUCKET,
+    DEFAULT_JOBS_MAX_AGE,
     JOBS_STREAM,
     RESULTS_STREAM,
     RTA_CONFIG_KEYS,
@@ -313,6 +314,8 @@ async def _provision(url: str) -> None:
             name=JOBS_STREAM,
             subjects=["rta.v1.jobs.>"],
             storage=StorageType.MEMORY,
+            # Seconds. Same limit as [rta] jobs_max_age and the production stream.
+            max_age=DEFAULT_JOBS_MAX_AGE,
             duplicate_window=120,
         )
         await jetstream.add_stream(
@@ -332,6 +335,16 @@ async def _stream_messages(url: str, stream: str) -> int:
     try:
         info = await client.jetstream().stream_info(stream)
         return int(info.state.messages)
+    finally:
+        await client.close()
+
+
+async def _stream_max_age(url: str, stream: str) -> float:
+    """Return a stream MaxAge in seconds."""
+    client = await nats.connect(url, connect_timeout=2, allow_reconnect=False, max_reconnect_attempts=0)
+    try:
+        info = await client.jetstream().stream_info(stream)
+        return float(info.config.max_age)
     finally:
         await client.close()
 
@@ -435,6 +448,11 @@ def bus(nats_url: str) -> "Iterator[RTABus]":
         yield client
     finally:
         client.close()
+
+
+def test_jobs_stream_max_age_is_one_day(nats_url: str) -> None:
+    """RTA_JOBS MaxAge is one day, the same limit bulk_query uses."""
+    assert asyncio.run(_stream_max_age(nats_url, JOBS_STREAM)) == DEFAULT_JOBS_MAX_AGE
 
 
 def test_publish_dedupes_on_msg_id(bus: RTABus) -> None:

@@ -23,7 +23,7 @@ The published TransferJob is validated by :func:`rucio.transfertool.rta_bus.vali
 Source and destination URLs are the PFNs ``DirectTransfer`` already generated:
 the finisher matches ``source_url_used`` with ``==``, so those strings are not
 rewritten. Checksums are lowercase hex, adler32 padded to 8 characters and md5
-to 32. ``Nats-Msg-Id`` is ``<transfer_id>:<attempt>``.
+to 32. ``Nats-Msg-Id`` is ``transfer_id``.
 
 The exact EEXIST sentence (``Destination file exists and overwrite is not
 enabled``) lives in the vendored result schema. This module does not reword it.
@@ -191,8 +191,9 @@ class RTATransfertool(Transfertool):
 
     ``external_host`` is ``rta://<cluster_name>``. One submit call publishes
     one TransferJob and returns its ``transfer_id``, which Rucio stores as
-    ``external_id``. That id is the request id, so a repeated submit of the
-    same attempt is deduplicated by ``Nats-Msg-Id``.
+    ``external_id``. That id is the request id. Each retry is a new request
+    id, so a repeated submit of the same request is deduplicated by
+    ``Nats-Msg-Id``.
     """
 
     external_name = "rta"
@@ -394,7 +395,7 @@ class RTATransfertool(Transfertool):
         not parsed or rewritten.
 
         :param transfer: The file to submit.
-        :returns: The job document, the subject, and ``transfer_id:attempt``.
+        :returns: The job document, the subject, and ``transfer_id``.
         :raises RucioException: The hop has no request id or no sources, or a token is missing.
         """
         request_id = transfer.rws.request_id
@@ -419,7 +420,7 @@ class RTATransfertool(Transfertool):
         subject = job_subject(lane, vo, dst_name)
         for source in transfer.sources:
             job_subject(lane, vo, source.rse.name)
-        msg_id = job_message_id(request_id, attempt)
+        msg_id = job_message_id(request_id)
         created = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
         lifetime = transfer.rws.attributes.get("lifetime")
         if isinstance(lifetime, bool) or not isinstance(lifetime, int) or lifetime <= 0:
@@ -514,7 +515,7 @@ class RTATransfertool(Transfertool):
         except (RTASchemaError, RTABusError) as error:
             raise TransferToolWrongAnswer(error) from error
         if ack.duplicate:
-            self.logger(logging.INFO, "RTA job %s attempt was already published", job["transfer_id"])
+            self.logger(logging.INFO, "RTA job %s was already published", job["transfer_id"])
         return str(job["transfer_id"])
 
     def bulk_query(

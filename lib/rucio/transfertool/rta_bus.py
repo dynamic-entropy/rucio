@@ -21,7 +21,7 @@ elsewhere (``rta admin init``); this module publishes and consumes them.
 Subjects and buckets follow the v1 layout:
 
 * jobs: ``rta.v1.jobs.<lane>.<vo>.<dst_rse>`` on stream ``RTA_JOBS``,
-  header ``Nats-Msg-Id`` equal to ``<transfer_id>:<attempt>``
+  header ``Nats-Msg-Id`` equal to ``transfer_id``
 * results: ``rta.v1.results.<vo>`` on stream ``RTA_RESULTS``, durable
   pull consumer ``rucio-<vo>`` with explicit ack
 * cancels: KV bucket ``rta_cancel``, key ``transfer_id``
@@ -173,23 +173,21 @@ def _require_token(value: str, label: str) -> None:
         raise RTABusError(f"{label} must be letters, digits, hyphen, or underscore")
 
 
-def job_message_id(transfer_id: str, attempt: int) -> str:
+def job_message_id(transfer_id: str) -> str:
     """
-    Return the JetStream deduplication id for one submission attempt.
+    Return the JetStream deduplication id for one job.
 
-    A later attempt of the same transfer uses a different id, so the new
-    tokens are not dropped by the duplicate window. Republishing the same
-    attempt keeps the same id.
+    Rucio assigns a new request id on each retry, and ``transfer_id`` is
+    that request id, so the id already differs per attempt. Republishing
+    the same request keeps the same id. The job document still carries
+    its own ``attempt`` field.
 
     :param transfer_id: Job ``transfer_id``. One NATS token.
-    :param attempt: Job ``attempt`` (the Rucio retry count).
-    :returns: ``<transfer_id>:<attempt>``.
-    :raises RTABusError: The id is not a token or the attempt is negative.
+    :returns: ``transfer_id``.
+    :raises RTABusError: The id is not a token.
     """
     _require_token(transfer_id, "transfer_id")
-    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
-        raise RTABusError("attempt must be a non-negative integer")
-    return f"{transfer_id}:{attempt}"
+    return transfer_id
 
 
 def job_subject(lane: str, vo: str, rse: str) -> str:
@@ -663,14 +661,14 @@ class RTABus:
         Publish one TransferJob and wait for the JetStream PubAck.
 
         The payload is validated and then published unchanged. ``msg_id`` is
-        sent as ``Nats-Msg-Id`` and must equal ``<transfer_id>:<attempt>``.
+        sent as ``Nats-Msg-Id`` and must equal ``transfer_id``.
         ``PublishAck.duplicate`` is true when JetStream dropped this body
         because that id was already published. The subject must be
         ``rta.v1.jobs.<lane>.<vo>.<destination rse>`` for that job.
 
         :param subject: JetStream subject.
         :param payload: UTF-8 JSON TransferJob.
-        :param msg_id: Deduplication id. ``<transfer_id>:<attempt>``.
+        :param msg_id: Deduplication id. The job ``transfer_id``.
         :param timeout: Seconds to wait for the PubAck.
         :returns: The publish acknowledgement, including ``duplicate``.
         :raises RTASchemaError: The payload is not a TransferJob.
@@ -683,9 +681,9 @@ class RTABus:
         attempt = document.get("attempt")
         if not isinstance(transfer_id, str) or isinstance(attempt, bool) or not isinstance(attempt, int):
             raise RTASchemaError("transfer job", "transfer_id or attempt has the wrong type")
-        canonical = job_message_id(transfer_id, attempt)
+        canonical = job_message_id(transfer_id)
         if msg_id != canonical:
-            raise RTABusError("Nats-Msg-Id must equal transfer_id and attempt")
+            raise RTABusError("Nats-Msg-Id must equal transfer_id")
         expected = _job_subject_for(document)
         if subject != expected:
             raise RTABusError("job subject does not match lane, vo, and destination RSE")

@@ -305,8 +305,8 @@ def test_submit_job_validates_and_keeps_pfns(
     bus.publish_job.assert_called_once()
     subject, payload, msg_id = bus.publish_job.call_args.args[:3]
     assert subject == "rta.v1.jobs.normal.def.DST_DISK"
-    assert msg_id == job_message_id(_REQUEST_ID, 2)
-    assert msg_id == f"{_REQUEST_ID}:2"
+    assert msg_id == job_message_id(_REQUEST_ID)
+    assert msg_id == _REQUEST_ID
     document = validate_job(payload)
     assert document["sources"][0]["url"] == _SRC_URL
     assert document["sources"][1]["url"] == _SRC_URL_2
@@ -426,13 +426,16 @@ def test_update_priority_only_logs(caplog: pytest.LogCaptureFixture) -> None:
     assert _REQUEST_ID in caplog.text
 
 
-def test_schema_says_msg_id_includes_attempt() -> None:
-    """The vendored job description matches Nats-Msg-Id = transfer_id:attempt."""
+def test_schema_says_msg_id_is_transfer_id() -> None:
+    """The vendored job description matches Nats-Msg-Id = transfer_id."""
     job = json.loads((_SCHEMA / "transfer_job.json").read_text(encoding="utf-8"))
     result = json.loads((_SCHEMA / "transfer_result.json").read_text(encoding="utf-8"))
-    assert "transfer_id:attempt" in job["description"]
-    assert "Nats-Msg-Id equal to transfer_id." not in job["description"]
-    assert "transfer_id:attempt" in job["properties"]["transfer_id"]["description"]
+    assert "Nats-Msg-Id equal to transfer_id." in job["description"]
+    assert "transfer_id:attempt" not in job["description"]
+    transfer_id = job["properties"]["transfer_id"]["description"]
+    assert "NATS Msg-Id" in transfer_id
+    assert "transfer_id:attempt" not in transfer_id
+    assert "transfer_id + ':' + state" in result["description"]
     message = result["$defs"]["transferError"]["properties"]["message"]["description"]
     assert "Destination file exists and overwrite is not enabled" in message
 

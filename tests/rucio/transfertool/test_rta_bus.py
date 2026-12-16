@@ -67,9 +67,9 @@ def _token(prefix: str) -> str:
     return prefix + uuid.uuid4().hex
 
 
-def _msg_id(transfer_id: str, attempt: int = 2) -> str:
+def _msg_id(transfer_id: str) -> str:
     """The deduplication id the bus requires for ``_job``."""
-    return job_message_id(transfer_id, attempt)
+    return job_message_id(transfer_id)
 
 
 def _job(transfer_id: str) -> bytes:
@@ -405,7 +405,7 @@ def bus(nats_url: str) -> "Iterator[RTABus]":
 
 
 def test_publish_dedupes_on_msg_id(bus: RTABus) -> None:
-    """A second publish with the same Nats-Msg-Id is acknowledged as a duplicate."""
+    """The same transfer_id is a duplicate, including when attempt changes."""
     transfer_id = _token("dedupe")
     payload = _job(transfer_id)
     subject = job_subject("normal", "atlas", "SITE_B_DATADISK")
@@ -418,9 +418,9 @@ def test_publish_dedupes_on_msg_id(bus: RTABus) -> None:
     assert second.seq == first.seq
     retried = json.loads(payload)
     retried["attempt"] = 3
-    third = bus.publish_job(subject, json.dumps(retried).encode(), _msg_id(transfer_id, 3))
-    assert third.duplicate is False
-    assert third.seq != first.seq
+    third = bus.publish_job(subject, json.dumps(retried).encode(), message_id)
+    assert third.duplicate is True
+    assert third.seq == first.seq
 
 
 def test_publish_schema_rejection_does_not_store_a_message(bus: RTABus, nats_url: str) -> None:

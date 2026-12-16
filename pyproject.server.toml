@@ -122,6 +122,7 @@ script-files = [
   "bin/rucio-conveyor-poller",
   "bin/rucio-conveyor-preparer",
   "bin/rucio-conveyor-receiver",
+  "bin/rucio-conveyor-receiver-rta",
   "bin/rucio-conveyor-stager",
   "bin/rucio-conveyor-submitter",
   "bin/rucio-conveyor-throttler",

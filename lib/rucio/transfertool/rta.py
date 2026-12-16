@@ -27,6 +27,10 @@ to 32. ``Nats-Msg-Id`` is ``transfer_id``.
 
 The exact EEXIST sentence (``Destination file exists and overwrite is not
 enabled``) lives in the vendored result schema. This module does not reword it.
+
+:class:`RTATransferStatusReport` reads a TransferResult for the conveyor
+receiver. ``CANCELED`` is recorded and acked there. It is not stored as
+``FAILED``, because a failed request is retried.
 """
 
 from __future__ import annotations
@@ -39,11 +43,21 @@ import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from rucio.common.config import config_get_bool
 from rucio.common.constants import RseAttr
 from rucio.common.exception import RucioException, TransferToolTimeout, TransferToolWrongAnswer
 from rucio.core.oidc import request_token
+from rucio.core.request import get_source_rse
 from rucio.core.rse import determine_audience_for_rse, determine_scope_for_rse
-from rucio.transfertool.fts3 import _pick_fts_checksum, _scitags_ids, build_job_params
+from rucio.db.sqla.constants import RequestState
+from rucio.transfertool.fts3 import (
+    FTS_FILE_EXISTS_ERROR_MSG,
+    FTS_FILE_EXISTS_ERROR_MSG_LEGACY,
+    Fts3TransferStatusReport,
+    _pick_fts_checksum,
+    _scitags_ids,
+    build_job_params,
+)
 from rucio.transfertool.rta_bus import (
     RTABus,
     RTABusError,
@@ -53,10 +67,12 @@ from rucio.transfertool.rta_bus import (
     job_message_id,
     job_subject,
 )
-from rucio.transfertool.transfertool import Transfertool, TransferToolBuilder
+from rucio.transfertool.transfertool import TransferStatusReport, Transfertool, TransferToolBuilder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+
+    from sqlalchemy.orm import Session
 
     from rucio.common.types import LoggerFunction
     from rucio.core.request import DirectTransfer
@@ -73,6 +89,8 @@ _LANES = ("high", "normal", "low")
 _CHECKSUM_MODES = ("none", "source", "target", "both")
 _DEFAULT_EXPIRES = datetime.timedelta(hours=12)
 _CANCEL_REASON = "request cancelled"
+# requests.err_msg is String(4000). The result schema already caps the message.
+_ERR_MSG_LIMIT = 4000
 
 _BUS_LOCK = threading.Lock()
 _BUS: RTABus | None = None
@@ -735,3 +753,307 @@ class RTATransfertool(Transfertool):
             transfer_id,
             priority,
         )
+
+
+def _parse_stamp(value: Any) -> datetime.datetime | None:
+    """Return ``value`` as a naive UTC datetime, or None when it is not a stamp.
+
+    The requests table stores naive UTC. An aware value is converted to UTC
+    and the timezone is dropped. ``Z`` is accepted on Python 3.9.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _reason_text(error: Any) -> str | None:
+    """Return the result error message unchanged, capped at the err_msg column.
+
+    The receiver must not prepend ``TRANSFER_FAILED:``. The schema message is
+    already the FTS-shaped sentence stored in ``requests.err_msg``.
+    """
+    if not isinstance(error, dict):
+        return None
+    message = error.get("message")
+    if not isinstance(message, str) or not message:
+        return None
+    return message[:_ERR_MSG_LIMIT]
+
+
+def _error_code(error: Any) -> str | None:
+    """Return ``error.code`` when it is a string."""
+    if isinstance(error, dict) and isinstance(error.get("code"), str):
+        return error["code"]
+    return None
+
+
+def _dst_file_for_fts(dst_file: Any) -> dict[str, Any]:
+    """Map a result ``dst_file`` onto the keys the FTS overwrite helpers read.
+
+    The wire field is ``size``. ``_dst_file_set_and_file_correct`` and
+    ``_dst_file_set_and_file_corrupted`` read ``file_size``.
+    """
+    if not isinstance(dst_file, dict):
+        return {}
+    return {
+        "file_size": dst_file.get("size"),
+        "checksum_type": dst_file.get("checksum_type") or "",
+        "checksum_value": dst_file.get("checksum_value"),
+    }
+
+
+def _attribute_dict(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of the request attributes, or an empty dict."""
+    raw = request.get("attributes") or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    return dict(raw)
+
+
+class RTATransferStatusReport(TransferStatusReport):
+    """
+    Map one TransferResult onto the request columns and the Hermes message.
+
+    ``DONE`` and ``FAILED`` update a request that is still ``SUBMITTED`` and
+    whose ``external_id`` is this result's ``transfer_id``. ``EEXIST`` with a
+    ``dst_file`` whose size and checksum match the request is ``DONE``.
+    ``CANCELED`` is the outcome of a Rucio-initiated cancel. It is not stored
+    as ``FAILED``, because ``should_retry_request`` retries every failed
+    request and the cancel path has already archived this one.
+
+    A result for any other request is ignored. ``disposition`` says which:
+
+    * ``update`` — the request columns should change
+    * ``canceled`` — recorded, and left unchanged
+    * ``stale`` — ``transfer_id`` is not ``external_id``
+    * ``not_submitted`` — the request already left ``SUBMITTED``
+    * ``missing`` — no request with this id
+    """
+
+    supported_db_fields = [
+        "state",
+        "external_id",
+        "started_at",
+        "transferred_at",
+        "staging_started_at",
+        "staging_finished_at",
+        "source_rse_id",
+        "err_msg",
+        "attributes",
+    ]
+
+    def __init__(
+        self,
+        request_id: str,
+        result: Mapping[str, Any],
+        external_host: str | None = None,
+        request: dict[str, Any] | None = None,
+    ) -> None:
+        """
+        :param request_id: Rucio request id from the result.
+        :param result: A TransferResult object. The bus has already validated it.
+        :param external_host: ``rta://<cluster>`` when the caller knows it.
+            Otherwise the request row supplies it.
+        :param request: Request row, when the caller already loaded it.
+        """
+        super().__init__(request_id, request=request)
+        self._result = result
+        self.external_host = external_host
+        transfer_id = result.get("transfer_id")
+        self._transfer_id = transfer_id if isinstance(transfer_id, str) else ""
+        wire_state = result.get("state")
+        self._wire_state = wire_state if isinstance(wire_state, str) else ""
+        self.disposition = "uninitialized"
+        self._reason: str | None = None
+        self._src_url: str | None = None
+        self._dst_url: str | None = None
+        self._src_rse: str | None = None
+        self._dst_rse: str | None = None
+        self._bytes: int | None = None
+        self.external_id = None
+        self.started_at = None
+        self.transferred_at = None
+        self.staging_started_at = None
+        self.staging_finished_at = None
+        self.source_rse_id = None
+        self.err_msg = None
+        self.attributes = None
+
+    def __str__(self) -> str:
+        return "RTA transfer %s request %s %s" % (self._transfer_id, self.request_id, self._wire_state)
+
+    @property
+    def transferred_bytes(self) -> int | None:
+        """Byte count from the result, when it was an integer."""
+        return self._bytes
+
+    def initialize(self, session: "Session", logger: "LoggerFunction" = logging.log) -> None:
+        """Fill the request columns from the result, or mark the result ignored."""
+        request = self.request(session)
+        if not request:
+            self.disposition = "missing"
+            logger(
+                logging.WARNING,
+                "%s: no request with this id in the database. Skipping. external_id: %s",
+                self.request_id,
+                self._transfer_id,
+            )
+            return
+        if request.get("state") != RequestState.SUBMITTED:
+            self.disposition = "not_submitted"
+            logger(
+                logging.DEBUG,
+                "Request %s is %s, not SUBMITTED; dropping RTA result %s",
+                self.request_id,
+                request.get("state"),
+                self._wire_state,
+            )
+            return
+        if request.get("external_id") != self._transfer_id:
+            self.disposition = "stale"
+            logger(
+                logging.WARNING,
+                "Response %s with transfer id %s is different from the request transfer id %s, will not update",
+                self.request_id,
+                self._transfer_id,
+                request.get("external_id"),
+            )
+            return
+
+        self.external_host = self.external_host or request.get("external_host") or "rta://"
+        error = self._result.get("error")
+        reason = _reason_text(error)
+        dst_file = _dst_file_for_fts(self._result.get("dst_file"))
+        source_url = self._result.get("source_url_used")
+        self._src_url = source_url if isinstance(source_url, str) else None
+        dest_url = request.get("dest_url")
+        self._dst_url = dest_url if isinstance(dest_url, str) else None
+        dest_rse = request.get("dest_rse")
+        self._dst_rse = dest_rse if isinstance(dest_rse, str) else None
+        reported_bytes = self._result.get("bytes")
+        if isinstance(reported_bytes, bool) or not isinstance(reported_bytes, int):
+            self._bytes = None
+        else:
+            self._bytes = reported_bytes
+
+        if self._wire_state == "CANCELED":
+            self.disposition = "canceled"
+            self._reason = None
+            logger(
+                logging.INFO,
+                "Recorded RTA cancel for request %s transfer %s; the cancel path already owns the request",
+                self.request_id,
+                self._transfer_id,
+            )
+            return
+
+        new_state: RequestState | None = None
+        if self._wire_state == "DONE":
+            new_state = RequestState.DONE
+        elif self._wire_state == "FAILED":
+            if _error_code(error) == "EEXIST" and Fts3TransferStatusReport._dst_file_set_and_file_correct(request, dst_file):
+                new_state = RequestState.DONE
+                logger(
+                    logging.INFO,
+                    "RTA EEXIST for %s matches the destination file; marking DONE",
+                    self.request_id,
+                )
+            else:
+                new_state = RequestState.FAILED
+        if new_state is None:
+            self.disposition = "ignored"
+            logger(logging.WARNING, "RTA result for %s has no usable state %s", self.request_id, self._wire_state)
+            return
+
+        src_name, src_id = self._used_source(request, session, logger)
+        self._reason = reason
+        self._src_rse = src_name
+        self.state = new_state
+        self.external_id = self._transfer_id
+        self.started_at = _parse_stamp(self._result.get("started_at"))
+        self.transferred_at = _parse_stamp(self._result.get("finished_at"))
+        self.staging_started_at = None
+        self.staging_finished_at = None
+        self.source_rse_id = src_id
+        if new_state == RequestState.FAILED:
+            self.err_msg = reason
+            self.attributes = self._overwrite_corrupted(request, reason, dst_file, session)
+        else:
+            self.err_msg = None
+            self.attributes = None
+        self.disposition = "update"
+
+    def get_monitor_msg_fields(self, session: "Session", logger: "LoggerFunction" = logging.log) -> dict[str, Any]:
+        """Return the Hermes fields for this result.
+
+        ``reason`` is the result message with nothing prepended. ``bytes`` is
+        the result byte count. The source RSE is the one whose URL was used.
+        """
+        self.ensure_initialized(session, logger)
+        fields: dict[str, Any] = {
+            "transfer_link": "%s/%s" % (self.external_host or "rta://", self._transfer_id),
+            "reason": self._reason,
+            "src-type": "DISK",
+            "src-rse": self._src_rse,
+            "src-url": self._src_url,
+            "dst-type": "DISK",
+            "dst-rse": self._dst_rse,
+            "dst-url": self._dst_url,
+            "started_at": self.started_at,
+            "transferred_at": self.transferred_at,
+        }
+        if self._bytes is not None:
+            fields["bytes"] = self._bytes
+            fields["file-size"] = self._bytes
+        return fields
+
+    def _used_source(
+        self,
+        request: Mapping[str, Any],
+        session: "Session",
+        logger: "LoggerFunction",
+    ) -> tuple[str | None, Any]:
+        """Return the source RSE name and id the agent actually copied from."""
+        if self._src_url:
+            name, rse_id = get_source_rse(self.request_id, self._src_url, session=session, logger=logger)
+            if name and rse_id:
+                logger(logging.DEBUG, "RTA used source RSE %s for %s", name, self._src_url)
+                return name, rse_id
+        fallback_name = request.get("source_rse")
+        name = fallback_name if isinstance(fallback_name, str) else None
+        return name, request.get("source_rse_id")
+
+    def _overwrite_corrupted(
+        self,
+        request: Mapping[str, Any],
+        reason: str | None,
+        dst_file: Mapping[str, Any],
+        session: "Session",
+    ) -> dict[str, Any] | None:
+        """Set ``overwrite`` when a failed EEXIST left a corrupted destination file.
+
+        This follows the FTS receiver: the attribute is set only when
+        ``transfers.overwrite_corrupted_files`` is on and the reported file
+        does not match the request size or checksum.
+        """
+        if not reason or not any(text in reason for text in (FTS_FILE_EXISTS_ERROR_MSG, FTS_FILE_EXISTS_ERROR_MSG_LEGACY)):
+            return None
+        if not Fts3TransferStatusReport._dst_file_set_and_file_corrupted(request, dict(dst_file)):
+            return None
+        if not config_get_bool("transfers", "overwrite_corrupted_files", default=False, session=session):
+            return None
+        attributes = _attribute_dict(request)
+        attributes["overwrite"] = True
+        return attributes

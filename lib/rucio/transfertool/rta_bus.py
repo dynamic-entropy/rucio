@@ -83,6 +83,9 @@ RESULTS_STREAM = "RTA_RESULTS"
 CANCEL_BUCKET = "rta_cancel"
 STATE_BUCKET = "rta_state"
 TOKEN_QUEUE = "rucio-token"
+# One slow IdP call occupies one worker. The cap keeps a burst from opening
+# a thread and a database session per request.
+TOKEN_WORKERS = 8
 
 DEFAULT_CONNECT_TIMEOUT = 5.0
 DEFAULT_OPERATION_TIMEOUT = 10.0
@@ -562,9 +565,9 @@ class RTABus:
     wait up to ``connect_timeout`` for a reconnect that is already in progress,
     then fail with :class:`RTATimeoutError`. The next call tries again.
 
-    Token handlers run in a worker thread so a slow mint does not stall
-    JetStream acks on the loop. Handlers must be thread-safe and must not
-    call back into the bus.
+    Token handlers run on a pool of :data:`TOKEN_WORKERS` threads so a slow
+    mint does not stall JetStream acks on the loop or the other token
+    replies. Handlers must be thread-safe and must not call back into the bus.
 
     The loop thread is a daemon. :meth:`close` is idempotent and registered
     with :func:`atexit.register`. After :func:`os.fork`, the child drops the
@@ -594,6 +597,7 @@ class RTABus:
         self._result_subs: dict[str, "JetStreamContext.PullSubscription"] = {}
         self._pull_locks: dict[str, asyncio.Lock] = {}
         self._token_subs: dict[str, Subscription] = {}
+        self._token_executor: Optional[concurrent.futures.ThreadPoolExecutor] = _token_pool()
         atexit.register(self.close)
         os.register_at_fork(after_in_child=self._after_fork_child)
 
@@ -655,6 +659,7 @@ class RTABus:
             self._shutdown_requested.set()
         if thread is None:
             self._close_done = True
+            self._shutdown_token_executor()
             return
         limit = self._config.operation_timeout if timeout is None else timeout
         if limit <= 0:
@@ -665,6 +670,7 @@ class RTABus:
             self._force_stop_loop()
             thread.join(limit)
         self._close_done = True
+        self._shutdown_token_executor()
 
     def publish_job(self, subject: str, payload: bytes, msg_id: str, timeout: Optional[float] = None) -> PublishAck:
         """
@@ -790,8 +796,8 @@ class RTABus:
 
         The subscription uses queue group ``rucio-token``. ``handler`` is
         called with the request bytes and its return value is the reply.
-        It runs on a worker thread. A handler exception becomes a small
-        error reply and is not re-raised here.
+        It runs on the bounded token pool. A handler exception becomes a
+        small error reply and is not re-raised here.
 
         :param vo: Virtual organization. One NATS token.
         :param handler: Maps a request body to a reply body.
@@ -1127,11 +1133,18 @@ class RTABus:
             LOGGER.warning("RTA token request on %s failed schema: %s", message.subject, exc.detail)
             reply: object = _TOKEN_FAILURE
         else:
-            try:
-                reply = await asyncio.get_running_loop().run_in_executor(None, handler, message.data)
-            except Exception:
-                LOGGER.warning("RTA token responder failed on %s", message.subject)
+            executor = self._token_executor
+            if executor is None:
+                LOGGER.warning("RTA token responder on %s has no worker pool", message.subject)
                 reply = _TOKEN_FAILURE
+            else:
+                try:
+                    # The default executor is shared with the loop. A dedicated
+                    # pool keeps a mint burst from occupying it.
+                    reply = await asyncio.get_running_loop().run_in_executor(executor, handler, message.data)
+                except Exception:
+                    LOGGER.warning("RTA token responder failed on %s", message.subject)
+                    reply = _TOKEN_FAILURE
         if not isinstance(reply, bytes):
             LOGGER.warning("RTA token responder on %s did not return bytes", message.subject)
             reply = _TOKEN_FAILURE
@@ -1202,11 +1215,22 @@ class RTABus:
         self._result_subs = {}
         self._pull_locks = {}
         self._token_subs = {}
+        # The parent's workers are not in this process. Do not shut that pool
+        # down here: its locks may be held by a thread that did not survive.
+        self._token_executor = _token_pool()
         self._lock = threading.Lock()
         self._ready = threading.Event()
         self._shutdown_requested = threading.Event()
         if client is not None:
             _close_inherited_socket(client)
+
+    def _shutdown_token_executor(self) -> None:
+        """Drop queued token mints. Workers are daemons, so a stuck mint cannot hold the process."""
+        executor = self._token_executor
+        self._token_executor = None
+        if executor is None:
+            return
+        executor.shutdown(wait=False, cancel_futures=True)
 
     def _require_jetstream(self) -> "JetStreamContext":
         """Return the JetStream context or raise when it is gone."""
@@ -1214,6 +1238,11 @@ class RTABus:
         if jetstream is None:
             raise RTAConnectionError("RTA JetStream context is closed")
         return jetstream
+
+
+def _token_pool() -> concurrent.futures.ThreadPoolExecutor:
+    """Return the pool that runs token handlers off the NATS loop."""
+    return concurrent.futures.ThreadPoolExecutor(max_workers=TOKEN_WORKERS, thread_name_prefix="rta-token")
 
 
 def _stream_sequence(message: "Msg") -> str:

@@ -12,3 +12,8 @@ Files:
 
 These JSON Schemas are the v1 wire contract. Do not edit them in place.
 Copy a newer rta commit and update the commit recorded above.
+
+Local delta (decision #12, branch rta):
+  transfer_result.json agent_id allows '.' in addition to letters, digits,
+  hyphen, and underscore, so an FQDN such as rta-01.cern.ch is accepted.
+  natsToken is unchanged. transfer_id still rejects dots.

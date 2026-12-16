@@ -35,8 +35,10 @@
       "minimum": 0
     },
     "agent_id": {
-      "$ref": "#/$defs/natsToken",
-      "description": "Agent that ran the transfer."
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "description": "Agent that ran the transfer. Letters, digits, hyphen, underscore, and dot, so an FQDN such as rta-01.cern.ch is accepted. This is not a NATS subject token: transfer_id still rejects dots."
     },
     "delivery": {
       "type": "integer",

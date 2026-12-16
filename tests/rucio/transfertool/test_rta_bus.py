@@ -246,6 +246,21 @@ def test_schema_source_records_the_rta_commit() -> None:
     assert "schema/v1/" in text
 
 
+def test_result_agent_id_allows_a_dotted_fqdn() -> None:
+    """agent_id accepts an FQDN. transfer_id stays a NATS token and rejects dots."""
+    transfer_id = _token("agent")
+    document = json.loads(_result(transfer_id))
+    document["agent_id"] = "rta-01.cern.ch"
+    validate_result(json.dumps(document).encode())
+    document["agent_id"] = "not a host"
+    with pytest.raises(RTASchemaError):
+        validate_result(json.dumps(document).encode())
+    document["agent_id"] = "rta-01.cern.ch"
+    document["transfer_id"] = "rta-01.cern.ch"
+    with pytest.raises(RTASchemaError):
+        validate_result(json.dumps(document).encode())
+
+
 def test_schema_accepts_a_job_and_rejects_a_broken_one() -> None:
     """Outgoing jobs and incoming results are checked against the vendored schemas."""
     transfer_id = _token("job")

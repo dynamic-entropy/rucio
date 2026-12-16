@@ -1353,37 +1353,70 @@ def list_transfer_admin_accounts(*, session: "Session") -> "set[InternalAccount]
     return set(result)
 
 
+def _transfertool_for_external_host(external_host):
+    """
+    Build the transfertool that owns this external host.
+
+    ``rta://`` is the prefix RTATransfertool registers as ``external_host``.
+    Every other host, including an FTS HTTPS endpoint, stays on FTS3Transfertool.
+    """
+    if isinstance(external_host, str) and external_host.startswith('rta://'):
+        return RTATransfertool(external_host=external_host)
+    return FTS3Transfertool(external_host=external_host)
+
+
 def update_transfer_priority(transfers_to_update, logger=logging.log):
     """
-    Update transfer priority in fts
+    Update transfer priority.
+
+    FTS still receives the priority on the job. RTA logs that a job already
+    queued keeps the lane it was submitted on.
 
     :param transfers_to_update: dict {external_host1: {transfer_id1: priority, transfer_id2: priority, ...}, ...}
     :param logger: decorated logger instance
     """
 
     for external_host, priority_by_transfer_id in transfers_to_update.items():
-        transfertool_obj = FTS3Transfertool(external_host=external_host)
+        transfertool_obj = _transfertool_for_external_host(external_host)
+        # The host prefix is the same test _transfertool_for_external_host uses.
+        # FTS3Transfertool.update_priority returns the FTS JSON body.
+        # RTATransfertool.update_priority returns None: it does not call the bus.
+        rta_host = isinstance(external_host, str) and external_host.startswith('rta://')
         for transfer_id, priority in priority_by_transfer_id.items():
             res = transfertool_obj.update_priority(transfer_id=transfer_id, priority=priority)
-            logger(logging.DEBUG, "Updated transfer %s priority in transfertool to %s: %s" % (transfer_id, priority, res['http_message']))
+            if rta_host:
+                logger(logging.DEBUG, "Updated transfer %s priority in transfertool to %s" % (transfer_id, priority))
+            else:
+                logger(logging.DEBUG, "Updated transfer %s priority in transfertool to %s: %s" % (transfer_id, priority, res['http_message']))
 
 
 def cancel_transfers(transfers_to_cancel, logger=logging.log):
     """
-    Cancel transfers in fts
+    Cancel transfers.
+
+    Rule deletion calls this with ``{external_host: {external_id, ...}}``.
+    An ``rta://`` host writes one cancel tombstone per id into ``rta_cancel``.
+    Any other host is cancelled on FTS, as before.
 
     :param transfers_to_cancel: dict {external_host1: {transfer_id1, transfer_id2}, external_host2: [...], ...}
     :param logger: decorated logger instance
     """
 
     for external_host, transfer_ids in transfers_to_cancel.items():
-        transfertool_obj = FTS3Transfertool(external_host=external_host)
+        transfertool_obj = _transfertool_for_external_host(external_host)
+        rta_host = isinstance(external_host, str) and external_host.startswith('rta://')
         for transfer_id in transfer_ids:
             try:
                 transfertool_obj.cancel(transfer_ids=[transfer_id])
-                logger(logging.DEBUG, "Cancelled FTS3 transfer %s on %s" % (transfer_id, transfertool_obj))
+                if rta_host:
+                    logger(logging.DEBUG, "Cancelled transfer %s on %s" % (transfer_id, transfertool_obj))
+                else:
+                    logger(logging.DEBUG, "Cancelled FTS3 transfer %s on %s" % (transfer_id, transfertool_obj))
             except Exception as error:
-                logger(logging.WARNING, 'Could not cancel FTS3 transfer %s on %s: %s' % (transfer_id, transfertool_obj, str(error)))
+                if rta_host:
+                    logger(logging.WARNING, 'Could not cancel transfer %s on %s: %s' % (transfer_id, transfertool_obj, str(error)))
+                else:
+                    logger(logging.WARNING, 'Could not cancel FTS3 transfer %s on %s: %s' % (transfer_id, transfertool_obj, str(error)))
 
 
 @METRICS.count_it

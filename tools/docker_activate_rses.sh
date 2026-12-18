@@ -153,3 +153,7 @@ fts-rest-whoami -v -s https://fts:8446
 
 # Delegate credentials to FTS
 fts-rest-delegate -vf -s https://fts:8446 -H 9999
+
+# davs + rta_enabled + oidc_support on the same XRootD servers. Root stays
+# the preferred FTS protocol. See tools/docker_activate_rta_rses.sh.
+"$(dirname "$0")/docker_activate_rta_rses.sh"

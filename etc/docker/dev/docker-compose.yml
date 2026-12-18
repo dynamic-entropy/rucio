@@ -550,6 +550,71 @@ services:
       iam-db:
         condition: service_healthy
 
+  # ------------------------------------------------------------------
+  # RTA: NATS JetStream and the transfer agent (profile rta)
+  # Single node here. etc/docker/dev/docker-compose.rta-cluster.yml
+  # turns this node into a 3-node JetStream cluster.
+  # Image: RTA_IMAGE (default ghcr.io/dynamic-entropy/rta:latest).
+  # ------------------------------------------------------------------
+  nats:
+    image: docker.io/library/nats:2.15-alpine
+    profiles:
+      - rta
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    volumes:
+      - vol-nats:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  rta-init:
+    image: ${RTA_IMAGE:-ghcr.io/dynamic-entropy/rta:latest}
+    profiles:
+      - rta
+    command: ["admin", "init"]
+    environment:
+      RTA_CONFIG: /etc/rta/rta.yaml
+      RTA_NATS_SERVERS: ${RTA_NATS_SERVERS:-nats://nats:4222}
+      RTA_NATS_URL: ${RTA_NATS_SERVERS:-nats://nats:4222}
+      NATS_URL: ${RTA_NATS_SERVERS:-nats://nats:4222}
+      RTA_CA_PATH: /etc/grid-security/certificates
+      RTA_AGENT_ID: rta-dev
+      RTA_CLUSTER_NAME: rta
+    volumes:
+      - ./rta/rta.yaml:/etc/rta/rta.yaml:ro
+      - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:ro
+    depends_on:
+      nats:
+        condition: service_healthy
+    restart: "no"
+
+  rta:
+    image: ${RTA_IMAGE:-ghcr.io/dynamic-entropy/rta:latest}
+    profiles:
+      - rta
+    command: ["run"]
+    environment:
+      RTA_CONFIG: /etc/rta/rta.yaml
+      RTA_NATS_SERVERS: ${RTA_NATS_SERVERS:-nats://nats:4222}
+      RTA_NATS_URL: ${RTA_NATS_SERVERS:-nats://nats:4222}
+      NATS_URL: ${RTA_NATS_SERVERS:-nats://nats:4222}
+      RTA_CA_PATH: /etc/grid-security/certificates
+      RTA_AGENT_ID: rta-dev
+      RTA_CLUSTER_NAME: rta
+      RTA_METRICS_ADDR: 127.0.0.1:9464
+    volumes:
+      - ./rta/rta.yaml:/etc/rta/rta.yaml:ro
+      - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:ro
+    depends_on:
+      rta-init:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   # ------------------------------------------------------------------
   # Named volumes for each container
@@ -576,6 +641,7 @@ volumes:
   vol-iam-db-mysql:
   vol-mysql8-mysql84:
   vol-postgres-data-v16:
+  vol-nats:
 
 networks:
   default:

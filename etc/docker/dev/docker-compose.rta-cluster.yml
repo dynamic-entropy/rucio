@@ -1,0 +1,70 @@
+# Optional 3-node JetStream cluster for the rta profile.
+#
+#   docker compose \
+#     --file etc/docker/dev/docker-compose.yml \
+#     --file etc/docker/dev/docker-compose.rta-cluster.yml \
+#     --profile storage --profile iam --profile rta up -d
+#
+# The service "nats" stays the name Rucio dials (nats://nats:4222). nats-2 and
+# nats-3 join the same cluster. rta admin init can then place R3 streams.
+
+name: dev
+
+services:
+  nats:
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats/nats-1.conf:/etc/nats/nats.conf:ro
+
+  nats-2:
+    image: docker.io/library/nats:2.15-alpine
+    profiles:
+      - rta
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats/nats-2.conf:/etc/nats/nats.conf:ro
+      - vol-nats-2:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  nats-3:
+    image: docker.io/library/nats:2.15-alpine
+    profiles:
+      - rta
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats/nats-3.conf:/etc/nats/nats.conf:ro
+      - vol-nats-3:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  rta-init:
+    environment:
+      RTA_NATS_SERVERS: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      RTA_NATS_URL: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      NATS_URL: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+    depends_on:
+      nats:
+        condition: service_healthy
+      nats-2:
+        condition: service_healthy
+      nats-3:
+        condition: service_healthy
+
+  rta:
+    environment:
+      RTA_NATS_SERVERS: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      RTA_NATS_URL: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      NATS_URL: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+
+volumes:
+  vol-nats-2:
+  vol-nats-3:

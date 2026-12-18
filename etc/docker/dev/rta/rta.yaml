@@ -1,0 +1,19 @@
+# Dev config for ghcr.io/dynamic-entropy/rta.
+# Compose sets RTA_CONFIG to this file and the same values as environment
+# variables (RTA_NATS_SERVERS, RTA_CA_PATH, RTA_AGENT_ID, RTA_CLUSTER_NAME).
+# `rta admin init` creates RTA_JOBS, the lane consumers, RTA_RESULTS, and the
+# rta_cancel / rta_state buckets. `rta run` is the agent.
+#
+# On a single NATS node, init that asks for 3 replicas fails. Use
+# docker-compose.rta-cluster.yml for that image.
+
+nats_servers:
+  - nats://nats:4222
+cluster_name: rta
+ca_path: /etc/grid-security/certificates
+agent_id: rta-dev
+max_active: 64
+drain_timeout: 10m
+token_margin: 300s
+metrics_enabled: false
+metrics_addr: 127.0.0.1:9464

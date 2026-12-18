@@ -1,0 +1,11 @@
+# Mount the host Docker socket into the Rucio container so
+# tests/test_conveyor_rta.py can pause the rta container mid-transfer.
+# Used by .github/workflows/rta-conveyor-e2e.yml. Do not use it for a
+# laptop session that does not need the restart test.
+
+name: dev
+
+services:
+  rucio:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

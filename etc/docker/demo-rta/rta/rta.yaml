@@ -1,0 +1,18 @@
+# Demo config for ghcr.io/dynamic-entropy/rta.
+# `rta admin init` creates RTA_JOBS (R3, MaxAge 1 day), the lane consumers,
+# RTA_RESULTS, and the rta_cancel / rta_state buckets. `rta run` is the agent.
+# Metrics listen on every interface so Prometheus, on the same Docker network,
+# can scrape /metrics. Override the image with RTA_IMAGE.
+
+nats_servers:
+  - nats://nats:4222
+  - nats://nats-2:4222
+  - nats://nats-3:4222
+cluster_name: rta
+ca_path: /etc/grid-security/certificates
+agent_id: rta-demo
+max_active: 64
+drain_timeout: 10m
+token_margin: 300s
+metrics_enabled: true
+metrics_addr: 0.0.0.0:9464

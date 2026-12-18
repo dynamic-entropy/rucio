@@ -1,0 +1,309 @@
+# One-command rta demo. From this directory:
+#
+#   docker compose up -d
+#   ./bootstrap.sh
+#
+# FTS is not part of this stack. The developer compose in etc/docker/dev
+# still has FTS; this file is the operator walkthrough.
+#
+# RTA_IMAGE overrides the agent (default ghcr.io/dynamic-entropy/rta:latest).
+# RUCIO_TAG selects the rucio-dev tag (default latest).
+# Prometheus starts only with: docker compose --profile observability up -d
+
+name: demo-rta
+
+x-rucio: &rucio
+  image: "docker.io/rucio/rucio-dev:${RUCIO_TAG:-latest}"
+  platform: linux/amd64
+  entrypoint: ["/bin/bash", "/rucio_source/etc/docker/demo-rta/rucio/entrypoint.sh"]
+  environment:
+    REQUESTS_CA_BUNDLE: /etc/pki/tls/certs/ca-bundle.crt
+    RUCIO_SOURCE_DIR: /rucio_source
+    RUCIO_HOME: /opt/rucio
+    RUCIO_CONFIG: /opt/rucio/etc/rucio.cfg
+    PYTHONDONTWRITEBYTECODE: "1"
+  volumes:
+    - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:ro,z
+    - ../../certs/rucio_ca.pem:/opt/rucio/etc/rucio_ca.pem:ro,z
+    - ../../certs/rucio_ca.pem:/etc/pki/ca-trust/source/anchors/rucio_ca.pem:ro,z
+    - ../../certs/hostcert_rucio.pem:/etc/grid-security/hostcert.pem:ro,z
+    - ../../certs/hostcert_rucio.key.pem:/etc/grid-security/hostkey.pem:ro,z
+    - ../../certs/ruciouser.pem:/tmp/usercert.pem:ro,z
+    - ../../certs/ruciouser.key.pem:/tmp/userkey.pem:ro,z
+    - ./rucio/rucio.cfg:/opt/rucio/etc/rucio.cfg:ro,z
+    - ./rucio/alembic.ini:/opt/rucio/etc/alembic.ini:ro,z
+    - ../dev/rucio/idpsecrets.json:/opt/rucio/etc/idpsecrets.json:ro,z
+    # Apache's WSGIScriptAlias points at /opt/rucio/lib/rucio/web. The published
+    # image leaves that directory empty; the branch tree supplies it.
+    - ../../../lib:/opt/rucio/lib:ro,z
+    - ../../../bin:/opt/rucio/bin:ro,z
+    - ../../../:/rucio_source:ro,z
+    - vol-py:/opt/rucio-extra
+
+services:
+  db:
+    image: docker.io/postgres:16
+    environment:
+      POSTGRES_USER: rucio
+      POSTGRES_DB: rucio
+      POSTGRES_PASSWORD: secret
+    command: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    volumes:
+      - vol-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      start_period: 10s
+      retries: 20
+
+  db-init:
+    <<: *rucio
+    command: ["bash", "/rucio_source/etc/docker/demo-rta/rucio/init-db.sh"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  rucio:
+    <<: *rucio
+    command: ["httpd", "-D", "FOREGROUND"]
+    ports:
+      - "127.0.0.1:8443:443"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -ksf -o /dev/null https://localhost/ping"]
+      interval: 5s
+      timeout: 5s
+      start_period: 90s
+      retries: 30
+
+  judge-evaluator:
+    <<: *rucio
+    command: ["rucio-judge-evaluator", "--sleep-time", "5"]
+    restart: unless-stopped
+    depends_on: &daemons-need
+      db-init:
+        condition: service_completed_successfully
+      rucio:
+        condition: service_healthy
+      rta-init:
+        condition: service_completed_successfully
+      rta:
+        condition: service_started
+
+  conveyor-submitter:
+    <<: *rucio
+    command: ["rucio-conveyor-submitter", "--sleep-time", "10"]
+    restart: unless-stopped
+    depends_on: *daemons-need
+
+  conveyor-receiver-rta:
+    <<: *rucio
+    command: ["rucio-conveyor-receiver-rta"]
+    restart: unless-stopped
+    depends_on: *daemons-need
+
+  conveyor-finisher:
+    <<: *rucio
+    command: ["rucio-conveyor-finisher", "--sleep-time", "5"]
+    restart: unless-stopped
+    depends_on: *daemons-need
+
+  xrd1:
+    image: "docker.io/rucio/test-xrootd:${RUCIO_TAG:-latest}"
+    platform: linux/amd64
+    environment:
+      XRDHOST: xrd1
+      XRDPORT: "1094"
+    volumes:
+      - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:z
+      - ../../certs/hostcert_xrd1.pem:/tmp/xrdcert.pem:Z
+      - ../../certs/hostcert_xrd1.key.pem:/tmp/xrdkey.pem:Z
+    ulimits:
+      nofile:
+        soft: 10240
+        hard: 10240
+
+  xrd2:
+    image: "docker.io/rucio/test-xrootd:${RUCIO_TAG:-latest}"
+    platform: linux/amd64
+    environment:
+      XRDHOST: xrd2
+      XRDPORT: "1095"
+    volumes:
+      - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:z
+      - ../../certs/hostcert_xrd2.pem:/tmp/xrdcert.pem:Z
+      - ../../certs/hostcert_xrd2.key.pem:/tmp/xrdkey.pem:Z
+    ulimits:
+      nofile:
+        soft: 10240
+        hard: 10240
+
+  # Token issuer: the same INDIGO IAM the Rucio demo uses. XRootD in the
+  # test-xrootd image is configured for https://indigoiam/ and SciTokens.
+  iam-db:
+    image: mariadb:10.11
+    environment:
+      TZ: Europe/Paris
+      MARIADB_ROOT_PASSWORD: supersecret
+    volumes:
+      - ../dev/iam/dbs_and_users.sql:/docker-entrypoint-initdb.d/01_dbs_and_users.sql:ro
+      - ../dev/iam/keycloak_db.sql:/docker-entrypoint-initdb.d/02_keycloak.sql:ro
+      - ../dev/iam/indigoiam_db.sql:/docker-entrypoint-initdb.d/03_indigoiam.sql:ro
+      - vol-iam:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -u indigoiam -psecret indigoiam -e \"select * from client_details where client_name='rucio'\" | grep rucio"]
+      interval: 5s
+      timeout: 5s
+      start_period: 20s
+      retries: 30
+
+  indigoiam-login-service:
+    image: indigoiam/iam-login-service:v1.8.2p2
+    platform: linux/amd64
+    environment:
+      IAM_JAVA_OPTS: "-Djava.security.egd=file:/dev/urandom -Dspring.profiles.active=prod,oidc,cern,registration,wlcg-scopes -Dlogging.file.name=/var/log/iam/iam.log"
+      IAM_JWT_DEFAULT_PROFILE: wlcg
+      IAM_HOST: indigoiam
+      IAM_PORT: "8090"
+      IAM_BASE_URL: https://indigoiam/
+      IAM_ISSUER: https://indigoiam/
+      IAM_FORWARD_HEADERS_STRATEGY: native
+      IAM_KEY_STORE_LOCATION: file:/keystore.jwks
+      IAM_JWK_CACHE_LIFETIME: "21600"
+      IAM_TOMCAT_ACCESS_LOG_ENABLED: "false"
+      IAM_TOMCAT_ACCESS_LOG_DIRECTORY: /tmp
+      IAM_ACTUATOR_USER_USERNAME: user
+      IAM_ACTUATOR_USER_PASSWORD: secret
+      IAM_LOCAL_RESOURCES_ENABLE: "true"
+      IAM_LOCAL_RESOURCES_LOCATION: file:/indigo-iam/local-resources
+      IAM_ORGANISATION_NAME: rucio-dc
+      IAM_TOPBAR_TITLE: "INDIGO IAM for rucio-dc"
+      IAM_DB_HOST: iam-db
+      IAM_DB_PORT: "3306"
+      IAM_DB_NAME: indigoiam
+      IAM_DB_USERNAME: indigoiam
+      IAM_DB_PASSWORD: secret
+    volumes:
+      - ../dev/iam/indigoiam_keystore.jwks:/keystore.jwks:ro
+    restart: unless-stopped
+    depends_on:
+      iam-db:
+        condition: service_healthy
+
+  indigoiam:
+    image: nginx
+    dns_search: cern.ch
+    environment:
+      TZ: Europe/Paris
+      NGINX_HOST: indigoiam
+      NGINX_PORT: "443"
+    volumes:
+      - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:z
+      - ../../certs/hostcert_indigoiam.pem:/etc/grid-security/hostcert.pem:z
+      - ../../certs/hostcert_indigoiam.key.pem:/etc/grid-security/hostkey.pem:z
+      - /dev/urandom:/dev/random
+      - ../dev/iam/indigoiam_nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+    depends_on:
+      - indigoiam-login-service
+
+  nats:
+    image: docker.io/library/nats:2.15-alpine
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats/nats-1.conf:/etc/nats/nats.conf:ro
+      - vol-nats:/data
+    healthcheck: &nats-health
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  nats-2:
+    image: docker.io/library/nats:2.15-alpine
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats/nats-2.conf:/etc/nats/nats.conf:ro
+      - vol-nats-2:/data
+    healthcheck: *nats-health
+
+  nats-3:
+    image: docker.io/library/nats:2.15-alpine
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats/nats-3.conf:/etc/nats/nats.conf:ro
+      - vol-nats-3:/data
+    healthcheck: *nats-health
+
+  rta-init:
+    image: ${RTA_IMAGE:-ghcr.io/dynamic-entropy/rta:latest}
+    command: ["admin", "init"]
+    environment: &rta-env
+      RTA_CONFIG: /etc/rta/rta.yaml
+      RTA_NATS_SERVERS: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      RTA_NATS_URL: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      NATS_URL: nats://nats:4222,nats://nats-2:4222,nats://nats-3:4222
+      RTA_CA_PATH: /etc/grid-security/certificates
+      RTA_AGENT_ID: rta-demo
+      RTA_CLUSTER_NAME: rta
+      RTA_METRICS_ADDR: 0.0.0.0:9464
+    volumes: &rta-volumes
+      - ./rta/rta.yaml:/etc/rta/rta.yaml:ro
+      - ../../certs/rucio_ca.pem:/etc/grid-security/certificates/5fca1cb1.0:ro
+    restart: "no"
+    depends_on:
+      nats:
+        condition: service_healthy
+      nats-2:
+        condition: service_healthy
+      nats-3:
+        condition: service_healthy
+
+  rta:
+    image: ${RTA_IMAGE:-ghcr.io/dynamic-entropy/rta:latest}
+    command: ["run"]
+    environment: *rta-env
+    volumes: *rta-volumes
+    ports:
+      - "127.0.0.1:9464:9464"
+    restart: unless-stopped
+    depends_on:
+      rta-init:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+      xrd1:
+        condition: service_started
+      xrd2:
+        condition: service_started
+
+  prometheus:
+    image: docker.io/prom/prometheus:v2.55.1
+    profiles:
+      - observability
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - vol-prometheus:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      rta:
+        condition: service_started
+
+volumes:
+  vol-db:
+  vol-py:
+  vol-iam:
+  vol-nats:
+  vol-nats-2:
+  vol-nats-3:
+  vol-prometheus:
+
+networks:
+  default:
+    name: demo-rta

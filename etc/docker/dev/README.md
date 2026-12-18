@@ -100,7 +100,7 @@ On the second display of the rule, its state has cleared to OK.
 
 ### Using the environment with rta instead of FTS
 
-The `rta` profile adds NATS and the published rta agent, and the storage bootstrap marks XRD1–XRD5 with `rta_enabled`, `oidc_support`, and a `davs` protocol. How to start it, including the optional 3-node NATS cluster and the conveyor test, is in [README-rta.md](README-rta.md).
+The `rta` profile adds NATS and the published rta agent, and the storage bootstrap marks XRD1–XRD5 with `rta_enabled`, `oidc_support`, and a `davs` protocol. How to start it, including the optional 3-node NATS cluster and the conveyor test, is in [README-rta.md](README-rta.md). A separate one-command demo that replaces FTS with rta is in [etc/docker/demo-rta](../demo-rta/README.md).
 
 ### Using the environment including monitoring
 

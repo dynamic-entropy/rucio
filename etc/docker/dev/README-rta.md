@@ -2,6 +2,8 @@
 
 `rta` is the HTTPS third-party-copy agent. The dev compose profile `rta` runs NATS JetStream and `ghcr.io/dynamic-entropy/rta` next to the XRootD servers that the `storage` profile already starts. Rucio publishes one hop at a time. The daemons are `conveyor-submitter`, `rucio-conveyor-receiver-rta`, and `conveyor-finisher`.
 
+The operator walkthrough, with rta and a 3-node NATS cluster instead of FTS, is [`etc/docker/demo-rta`](../demo-rta/README.md).
+
 ## Start
 
 From the repository root, with the storage and IAM profiles (tokens are minted by indigoiam):

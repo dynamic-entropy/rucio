@@ -641,3 +641,62 @@ def test_rta_is_registered() -> None:
     assert RseAttr.RTA_ENABLED == "rta_enabled"
     assert TRANSFERTOOL_CLASSES_BY_NAME["rta"] is RTATransfertool
     assert RTATransfertool.external_name == "rta"
+
+
+def test_empty_path_is_not_an_rta_hop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No hops means there is nothing for rta to submit."""
+    monkeypatch.setattr("rucio.transfertool.rta.RTAConfig.from_config", lambda: _config())
+    assigned, builder = RTATransfertool.submission_builder_for_path([])
+    assert assigned == []
+    assert builder is None
+
+
+def test_not_yet_owned_state_stays_submitted() -> None:
+    """A stored rta_state object is not lost, including one that is not yet active.
+
+    The agent writes the key once it claims the job. Until then the key is
+    absent and the age check applies. A present object, whatever its state
+    string, stays an empty report so the poller leaves the request SUBMITTED.
+    """
+    bus = MagicMock()
+    bus.kv_get_state.return_value = (
+        b'{"agent_id":"","lane":"normal","state":"queued","attempt":0,"updated_at":"2026-11-27T09:00:00Z"}'
+    )
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    result = tool.bulk_query(_requests(_ago(days=3)))
+    assert result["transfer-1"] == {}
+    assert result["transfer-1"] is not None
+
+
+def test_cancel_writes_one_tombstone_per_id() -> None:
+    """Each external id is its own rta_cancel key."""
+    bus = MagicMock()
+    second = "cccccccccccccccccccccccccccccccc"
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    tool.cancel([_REQUEST_ID, second])
+    assert [call.args[0] for call in bus.put_cancel.call_args_list] == [_REQUEST_ID, second]
+    for call in bus.put_cancel.call_args_list:
+        document = validate_cancel(call.args[1])
+        assert document["transfer_id"] == document["request_id"] == call.args[0]
+
+
+def test_cancel_timeout_is_transfer_tool_timeout() -> None:
+    """A KV write that does not finish is TransferToolTimeout."""
+    from rucio.common.exception import TransferToolTimeout
+    from rucio.transfertool.rta_bus import RTATimeoutError
+
+    bus = MagicMock()
+    bus.put_cancel.side_effect = RTATimeoutError("slow")
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    with pytest.raises(TransferToolTimeout):
+        tool.cancel([_REQUEST_ID])
+
+
+def test_cancel_bus_error_is_wrong_answer() -> None:
+    """A rejected tombstone is TransferToolWrongAnswer and nothing else is written."""
+    bus = MagicMock()
+    bus.put_cancel.side_effect = RTABusError("rejected")
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    with pytest.raises(TransferToolWrongAnswer):
+        tool.cancel([_REQUEST_ID, "cccccccccccccccccccccccccccccccc"])
+    assert bus.put_cancel.call_count == 1

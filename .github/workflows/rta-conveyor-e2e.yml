@@ -1,0 +1,120 @@
+# Rule-cycle tests for the rta conveyor on the dynamic-entropy/rucio fork.
+# Pushes to `rta` run the mocked-bus unit tests, then the dev compose stack
+# (storage + iam + 3-node NATS + ghcr.io/dynamic-entropy/rta) and
+# tests/test_conveyor_rta.py.
+#
+# The rta package must be readable by this repository's GITHUB_TOKEN.
+# Override the agent with the repository variable RTA_IMAGE.
+
+name: RTA conveyor
+
+on:
+  push:
+    branches:
+      - rta
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  unit:
+    name: Mocked-bus unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+          cache: pip
+      - name: Install Rucio
+        run: |
+          python -m pip install -U pip setuptools wheel
+          python -m pip install -e ".[dev]"
+      - name: Run RTA unit tests
+        run: pytest -v --tb=short tests/rucio/transfertool/test_rta.py tests/test_transfertool_rta.py
+
+  conveyor:
+    name: Rule-cycle e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Start storage, IAM, NATS, and rta
+        env:
+          DEV_PROFILES: storage,iam,rta
+          RTA_IMAGE: ${{ vars.RTA_IMAGE || 'ghcr.io/dynamic-entropy/rta:latest' }}
+        run: |
+          set -euo pipefail
+          compose() {
+            docker compose \
+              --file etc/docker/dev/docker-compose.yml \
+              --file etc/docker/dev/docker-compose.rta-cluster.yml \
+              --file etc/docker/dev/docker-compose.rta-e2e.yml \
+              --profile storage --profile iam --profile rta \
+              "$@"
+          }
+          compose pull
+          compose up -d
+          for _ in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' dev-rucio-1 2>/dev/null || echo missing)
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            sleep 5
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' dev-rucio-1)" = "healthy"
+          for _ in $(seq 1 60); do
+            rta_status=$(docker inspect -f '{{.State.Status}}' dev-rta-1 2>/dev/null || echo missing)
+            if [ "$rta_status" = "running" ]; then
+              break
+            fi
+            sleep 5
+          done
+          test "$(docker inspect -f '{{.State.Status}}' dev-rta-1)" = "running"
+          test "$(docker inspect -f '{{.State.ExitCode}}' dev-rta-init-1)" = "0"
+      - name: Bootstrap the database and XRD RSEs
+        run: |
+          docker exec -t dev-rucio-1 bash -c "
+            set -e
+            cd /rucio_source
+            ln -sf pyproject.server.toml pyproject.toml
+            pip install --no-cache-dir -e /rucio_source
+            tools/run_tests.sh -ir
+          "
+      - name: Run the conveyor rule-cycle tests
+        env:
+          RTA_IMAGE: ${{ vars.RTA_IMAGE || 'ghcr.io/dynamic-entropy/rta:latest' }}
+        run: |
+          docker exec -t \
+            -e RUCIO_RTA_E2E=1 \
+            -e DEV_PROFILES=storage,iam,rta \
+            -e RTA_CONTAINER=dev-rta-1 \
+            dev-rucio-1 tools/pytest.sh -v --tb=short tests/test_conveyor_rta.py
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker logs dev-rta-init-1 || true
+          docker logs dev-rta-1 || true
+          docker logs dev-nats-1 || true
+          docker exec -t dev-rucio-1 bash -c "tail -n 200 /var/log/rucio/httpd_error_log || true"
+      - name: Stop the stack
+        if: always()
+        run: |
+          docker compose \
+            --file etc/docker/dev/docker-compose.yml \
+            --file etc/docker/dev/docker-compose.rta-cluster.yml \
+            --file etc/docker/dev/docker-compose.rta-e2e.yml \
+            --profile storage --profile iam --profile rta \
+            down

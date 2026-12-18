@@ -31,7 +31,7 @@ x-rucio: &rucio
     - ../../certs/ruciouser.pem:/tmp/usercert.pem:ro,z
     - ../../certs/ruciouser.key.pem:/tmp/userkey.pem:ro,z
     - ./rucio/rucio.cfg:/opt/rucio/etc/rucio.cfg:ro,z
-    - ./rucio/alembic.ini:/opt/rucio/etc/alembic.ini:ro,z
+    - ./rucio/alembic.demo.ini:/opt/rucio/etc/alembic.ini:ro,z
     - ../dev/rucio/idpsecrets.json:/opt/rucio/etc/idpsecrets.json:ro,z
     # Apache's WSGIScriptAlias points at /opt/rucio/lib/rucio/web. The published
     # image leaves that directory empty; the branch tree supplies it.

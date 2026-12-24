@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import json
+import logging
 from datetime import datetime
 from io import StringIO
 from re import match
 from typing import TYPE_CHECKING, Any, Generic, Literal, Optional, TypeVar, Union, overload
+from urllib.parse import urlparse
 
 import sqlalchemy
 from dogpile.cache.api import NoValue
@@ -38,7 +40,7 @@ from rucio.db.sqla.session import read_session, stream_session, transactional_se
 from rucio.db.sqla.util import temp_table_mngr
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from sqlalchemy.orm import Session
     from sqlalchemy.sql._typing import _ColumnsClauseArgument
@@ -2045,6 +2047,10 @@ def fill_rse_expired(
 
 def determine_audience_for_rse(rse_id: str) -> str:
     """Construct the Audience claim for an RSE."""
+    # CMS sites set use_wlcg_audience so every storage accepts the WLCG audience.
+    # Unset, the claim stays the davs hostname list used by upstream Rucio.
+    if get_rse_attribute(rse_id, 'use_wlcg_audience'):  # type: ignore (session parameter missing)
+        return 'https://wlcg.cern.ch/jwt/v1/any'
     rse_protocols = get_rse_protocols(rse_id)
     # FIXME: At the time of writing, there does not appear to be a common
     # agreement on how sites will configure their storages.  Rucio had requested
@@ -2059,12 +2065,23 @@ def determine_scope_for_rse(
     rse_id: str,
     scopes: 'Iterable[str]',
     extra_scopes: Optional['Iterable[str]'] = None,
+    file_path: Optional[str] = None,
 ) -> str:
-    """Construct the Scope claim for an RSE."""
+    """Construct the Scope claim for an RSE.
+
+    ``file_path`` is optional. When it is omitted, each storage scope is bound
+    to the RSE davs prefix, which is the upstream Rucio behaviour. When it is
+    set, those scopes are bound to that path instead.
+    """
     if extra_scopes is None:
         extra_scopes = []
     rse_protocols = get_rse_protocols(rse_id)
     filtered_prefixes = set()
+    base_path = None
+    if file_path is not None:
+        base_path = get_rse_attribute(rse_id, RseAttr.OIDC_BASE_PATH)  # type: ignore (session parameter missing)
+        if base_path is not None:
+            file_path = file_path.removeprefix(base_path)
     for protocol in rse_protocols['protocols']:
         # Token support is exclusive to WebDAV.
         if protocol['scheme'] != 'davs':
@@ -2074,8 +2091,84 @@ def determine_scope_for_rse(
         # a base which should be removed from the prefix (in order for '/' to
         # mean the entire resource associated with that issuer).
         prefix = protocol['prefix']
-        if base_path := get_rse_attribute(rse_id, RseAttr.OIDC_BASE_PATH):  # type: ignore (session parameter missing)
+        if file_path is None:
+            if prefix_base := get_rse_attribute(rse_id, RseAttr.OIDC_BASE_PATH):  # type: ignore (session parameter missing)
+                prefix = prefix.removeprefix(prefix_base)
+        elif base_path is not None:
             prefix = prefix.removeprefix(base_path)
         filtered_prefixes.add(prefix)
-    all_scopes = [f'{s}:{p}' for s in scopes for p in filtered_prefixes] + list(extra_scopes)
+    if file_path is None:
+        all_scopes = [f'{s}:{p}' for s in scopes for p in filtered_prefixes] + list(extra_scopes)
+    else:
+        all_scopes = [f'{s}:{file_path}' for s in scopes for _p in filtered_prefixes] + list(extra_scopes)
     return ' '.join(sorted(all_scopes))
+
+
+def get_read_scope_for_tokens(
+    fileurl: str,
+    rws: Any = None,
+    logger: Optional['Callable[..., Any]'] = None,
+) -> Optional[str]:
+    """
+    Return the CMS read path for a source URL, or None when it cannot be derived.
+
+    The path is the URL prefix through the last ``store`` component. ``rws`` and
+    ``logger`` match the CMS FTS helper signature and are unused here.
+
+    :param fileurl: Source PFN.
+    :param rws: Request metadata. Unused.
+    :param logger: Logger. Unused.
+    :returns: A path beginning with ``/``, or None when ``store`` is absent.
+    """
+    del rws, logger
+    file_path = urlparse(fileurl).path
+    path_parts = file_path.split('/')
+    try:
+        store_index = len(path_parts) - 1 - path_parts[::-1].index('store')
+    except ValueError:
+        return None
+    return '/'.join(path_parts[:store_index + 1])
+
+
+def _token_scope_external(rws: Any) -> Optional[str]:
+    """Return the external DID scope carried by ``rws``, if there is one."""
+    if rws is None:
+        return None
+    scope = getattr(rws, 'scope', rws)
+    external = getattr(scope, 'external', None)
+    if isinstance(external, str) and external:
+        return external
+    if isinstance(scope, str) and scope:
+        return scope
+    return None
+
+
+def get_modify_scope_for_tokens(
+    fileurl: str,
+    rws: Any,
+    logger: 'Callable[..., Any]' = logging.log,
+) -> str:
+    """
+    Return the CMS write path for a destination URL.
+
+    A ``cms`` scope drops the last two path components. A ``user.`` or
+    ``group.`` scope drops the last three. Any other scope uses the file
+    path itself.
+
+    :param fileurl: Destination PFN.
+    :param rws: Object with a ``scope``, or None to use the file path.
+    :param logger: Logger used when the dataset scope is not recognised.
+    :returns: The path to place in the storage scope.
+    """
+    file_path = urlparse(fileurl).path
+    if rws is None:
+        return file_path
+
+    external = _token_scope_external(rws)
+    if external == 'cms':
+        return '/'.join(file_path.split('/')[:-2]) + '/'
+    if external is not None and (external.startswith('user.') or external.startswith('group.')):
+        return '/'.join(file_path.split('/')[:-3]) + '/'
+
+    logger(logging.WARNING, 'Could not determine the dataset scope for %s', file_path + ' ' + str(external))
+    return file_path

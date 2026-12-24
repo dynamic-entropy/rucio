@@ -119,8 +119,10 @@ class _World:
         self.requests: list[tuple[str, Any]] = []
         self.tokens: list[tuple[str, str, bool]] = []
         self.audiences: list[str] = []
-        self.scopes: list[tuple[str, list[str], list[str]]] = []
+        self.scopes: list[tuple[str, list[str], list[str], str | None]] = []
         self._queue: list[Any] = []
+        self.wlcg = False
+        self.sources: list[dict[str, Any]] | None = None
 
     def push(self, *tokens: Any) -> None:
         """Queue the values ``request_token`` returns, in call order."""
@@ -143,10 +145,26 @@ class _World:
         self.audiences.append(rse_id)
         return f"aud:{rse_id}"
 
-    def scope(self, rse_id: str, scopes: list[str], extra_scopes: list[str] | None = None) -> str:
+    def scope(
+        self,
+        rse_id: str,
+        scopes: list[str],
+        extra_scopes: list[str] | None = None,
+        file_path: str | None = None,
+    ) -> str:
         extra = list(extra_scopes or [])
-        self.scopes.append((rse_id, list(scopes), extra))
+        self.scopes.append((rse_id, list(scopes), extra, file_path))
         return f"scope:{rse_id}"
+
+    def attribute(self, rse_id: str, key: str, use_cache: bool = True) -> bool | None:
+        del rse_id, use_cache
+        if key == "use_wlcg_audience" and self.wlcg:
+            return True
+        return None
+
+    def get_sources(self, request_id: str, rse_id: str | None = None, *, session: Any = None) -> list[dict[str, Any]] | None:
+        del request_id, rse_id, session
+        return self.sources
 
 
 @pytest.fixture
@@ -158,6 +176,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(receiver_rta, "request_token", installed.request_token)
     monkeypatch.setattr(receiver_rta, "determine_audience_for_rse", installed.audience)
     monkeypatch.setattr(receiver_rta, "determine_scope_for_rse", installed.scope)
+    monkeypatch.setattr("rucio.transfertool.rta.get_rse_attribute", installed.attribute)
+    monkeypatch.setattr(receiver_rta.request_core, "get_sources", installed.get_sources)
     return installed
 
 
@@ -215,7 +235,7 @@ def test_source_request_mints_the_submit_scope(world: _World) -> None:
     assert body["exp"] == exp
     assert world.requests == [(_REQUEST_ID, None)]
     assert world.audiences == [_SRC]
-    assert world.scopes == [(_SRC, ["storage.read"], ["offline_access"])]
+    assert world.scopes == [(_SRC, ["storage.read"], ["offline_access"], None)]
     assert world.tokens == [(f"aud:{_SRC}", f"scope:{_SRC}", True)]
     assert _counter("token.{outcome}.{role}", outcome="ok", role="source") == before_ok + 1
     assert _latency_count() == before_latency + 1
@@ -229,8 +249,63 @@ def test_destination_request_mints_read_and_modify(world: _World) -> None:
     body = _reply(handle_token_request(_request(role="destination", rse_id=_DST_DASHED)))
     assert body["exp"] == exp
     assert world.audiences == [_DST]
-    assert world.scopes == [(_DST, ["storage.modify", "storage.read"], ["offline_access"])]
+    assert world.scopes == [(_DST, ["storage.modify", "storage.read"], ["offline_access"], None)]
     assert world.tokens == [(f"aud:{_DST}", f"scope:{_DST}", True)]
+
+
+_CMS_SRC_URL = "davs://cms-src.example:8443/store/mc/RunII/dataset/file.root"
+_CMS_DST_URL = "davs://cms-dst.example:8443/store/mc/RunII/dataset/file.root"
+
+
+def test_source_refresh_uses_cms_path_scope(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CMS source refresh binds storage.read to the path through store."""
+    from rucio.common.types import InternalScope
+
+    world.wlcg = True
+    world.sources = [{"url": _CMS_SRC_URL, "rse_id": _SRC}]
+    monkeypatch.setattr(
+        world,
+        "get_request",
+        lambda request_id, *, session=None: _row(scope=InternalScope("cms"), dest_url=_CMS_DST_URL),
+    )
+    monkeypatch.setattr(receiver_rta.request_core, "get_request", world.get_request)
+    world.push(_jwt(_NOW + 3600))
+    body = _reply(handle_token_request(_request()))
+    assert body["exp"] == _NOW + 3600
+    assert world.scopes == [(_SRC, ["storage.read"], ["offline_access"], "/store")]
+
+
+def test_destination_refresh_uses_cms_path_scope(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CMS destination refresh binds modify and read to the dataset directory."""
+    from rucio.common.types import InternalScope
+
+    world.wlcg = True
+    monkeypatch.setattr(
+        world,
+        "get_request",
+        lambda request_id, *, session=None: _row(scope=InternalScope("cms"), dest_url=_CMS_DST_URL),
+    )
+    monkeypatch.setattr(receiver_rta.request_core, "get_request", world.get_request)
+    world.push(_jwt(_NOW + 3600))
+    body = _reply(handle_token_request(_request(role="destination", rse_id=_DST_DASHED)))
+    assert body["exp"] == _NOW + 3600
+    assert world.scopes == [(_DST, ["storage.modify", "storage.read"], ["offline_access"], "/store/mc/RunII/")]
+
+
+def test_refresh_falls_back_without_wlcg_audience(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CMS path on the request does not change scopes unless use_wlcg_audience is set."""
+    from rucio.common.types import InternalScope
+
+    world.sources = [{"url": _CMS_SRC_URL, "rse_id": _SRC}]
+    monkeypatch.setattr(
+        world,
+        "get_request",
+        lambda request_id, *, session=None: _row(scope=InternalScope("cms"), dest_url=_CMS_DST_URL),
+    )
+    monkeypatch.setattr(receiver_rta.request_core, "get_request", world.get_request)
+    world.push(_jwt(_NOW + 3600))
+    _reply(handle_token_request(_request()))
+    assert world.scopes == [(_SRC, ["storage.read"], ["offline_access"], None)]
 
 
 def test_cache_hit_with_enough_lifetime_does_not_bypass(world: _World) -> None:

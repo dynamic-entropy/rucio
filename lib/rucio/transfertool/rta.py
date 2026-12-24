@@ -42,13 +42,15 @@ import re
 import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from rucio.common.config import config_get_bool
 from rucio.common.constants import RseAttr
 from rucio.common.exception import RucioException, TransferToolTimeout, TransferToolWrongAnswer
+from rucio.core import rse as rse_core
 from rucio.core.oidc import request_token
 from rucio.core.request import get_source_rse
-from rucio.core.rse import determine_audience_for_rse, determine_scope_for_rse
+from rucio.core.rse import determine_audience_for_rse, determine_scope_for_rse, get_rse_attribute
 from rucio.db.sqla.constants import RequestState
 from rucio.transfertool.fts3 import (
     FTS_FILE_EXISTS_ERROR_MSG,
@@ -94,6 +96,77 @@ _ERR_MSG_LIMIT = 4000
 
 _BUS_LOCK = threading.Lock()
 _BUS: RTABus | None = None
+_WLCG_AUDIENCE_ATTR = "use_wlcg_audience"
+
+
+def path_scope_for_rta_token(
+    rse_id: str,
+    scopes: list[str],
+    file_url: str | None,
+    rws: Any,
+    logger: "LoggerFunction" = logging.log,
+) -> str | None:
+    """
+    Return a CMS file path for token scopes, or None to keep the RSE prefix.
+
+    Path scopes are used only when the RSE has ``use_wlcg_audience`` and the
+    CMS helpers can derive a path from ``file_url``. Any other case returns
+    None so the caller requests the upstream RSE-level scopes.
+
+    :param rse_id: RSE whose attributes decide the token shape.
+    :param scopes: Storage scopes. ``storage.modify`` selects the write helper.
+    :param file_url: Source or destination PFN.
+    :param rws: Request metadata passed to the write helper.
+    :param logger: Logger passed to the write helper.
+    :returns: A path beginning with ``/``, or None.
+    """
+    if not file_url:
+        return None
+    try:
+        wlcg = get_rse_attribute(rse_id, _WLCG_AUDIENCE_ATTR)
+    except Exception:
+        logger(logging.DEBUG, "RTA could not read %s for RSE %s", _WLCG_AUDIENCE_ATTR, rse_id, exc_info=True)
+        return None
+    if not wlcg:
+        return None
+    # CMS helpers key off a ``store`` path component. Any other URL keeps
+    # the upstream RSE-level scopes.
+    if "store" not in urlparse(file_url).path.split("/"):
+        return None
+    read_helper = getattr(rse_core, "get_read_scope_for_tokens", None)
+    modify_helper = getattr(rse_core, "get_modify_scope_for_tokens", None)
+    if not callable(read_helper) or not callable(modify_helper):
+        return None
+    try:
+        if "storage.modify" in scopes:
+            file_path = modify_helper(file_url, rws, logger)
+        else:
+            file_path = read_helper(file_url, rws, logger)
+    except Exception:
+        logger(logging.WARNING, "RTA path scope helper failed for RSE %s", rse_id, exc_info=True)
+        return None
+    if not isinstance(file_path, str) or not file_path.startswith("/"):
+        return None
+    return file_path
+
+
+def scope_claim_for_rta_token(
+    rse_id: str,
+    scopes: list[str],
+    extra_scopes: list[str],
+    file_url: str | None = None,
+    rws: Any = None,
+    logger: "LoggerFunction" = logging.log,
+) -> str:
+    """
+    Build the token scope claim for one RTA endpoint.
+
+    :returns: The claim from :func:`determine_scope_for_rse`.
+    """
+    file_path = path_scope_for_rta_token(rse_id, scopes, file_url, rws, logger=logger)
+    if file_path is None:
+        return determine_scope_for_rse(rse_id, scopes=scopes, extra_scopes=extra_scopes)
+    return determine_scope_for_rse(rse_id, scopes=scopes, extra_scopes=extra_scopes, file_path=file_path)
 
 
 def lane_for(
@@ -391,19 +464,39 @@ class RTATransfertool(Transfertool):
             return self._bus
         return get_rta_bus()
 
-    def _mint(self, rse_id: str, rse_name: str, scopes: list[str]) -> str:
+    def _mint(
+        self,
+        rse_id: str,
+        rse_name: str,
+        scopes: list[str],
+        file_url: str | None = None,
+        rws: Any = None,
+    ) -> str:
         """
         Mint one bearer token. The scopes match FTS, including ``storage.read``
         on the destination so a StoRM stat succeeds.
 
+        When the RSE sets ``use_wlcg_audience``, the audience is the WLCG
+        audience and the storage scopes are bound to the CMS file path.
+        Otherwise the audience and scopes stay the upstream RSE-level values.
+
         :param rse_id: RSE id passed to the audience and scope helpers.
         :param rse_name: Used in the error when minting returns nothing.
         :param scopes: Storage scopes, without ``offline_access``.
+        :param file_url: PFN used to derive a CMS path scope.
+        :param rws: Request metadata used by the CMS write helper.
         :returns: The access token. It is not logged.
         :raises RucioException: The token endpoint returned nothing.
         """
         audience = determine_audience_for_rse(rse_id)
-        scope = determine_scope_for_rse(rse_id, scopes=scopes, extra_scopes=["offline_access"])
+        scope = scope_claim_for_rta_token(
+            rse_id,
+            scopes,
+            ["offline_access"],
+            file_url=file_url,
+            rws=rws,
+            logger=self.logger,
+        )
         token = request_token(audience, scope)
         if not token:
             raise RucioException("Failed to mint an RTA token for RSE %s" % rse_name)
@@ -498,14 +591,26 @@ class RTATransfertool(Transfertool):
                     "url": transfer.source_url(source),
                     "rse": source.rse.name,
                     "rse_id": source.rse.id,
-                    "token": self._mint(source.rse.id, source.rse.name, ["storage.read"]),
+                    "token": self._mint(
+                        source.rse.id,
+                        source.rse.name,
+                        ["storage.read"],
+                        file_url=transfer.source_url(source),
+                        rws=transfer.rws,
+                    ),
                 }
             )
         destination = {
             "url": transfer.dest_url,
             "rse": transfer.dst.rse.name,
             "rse_id": transfer.dst.rse.id,
-            "token": self._mint(transfer.dst.rse.id, transfer.dst.rse.name, ["storage.modify", "storage.read"]),
+            "token": self._mint(
+                transfer.dst.rse.id,
+                transfer.dst.rse.name,
+                ["storage.modify", "storage.read"],
+                file_url=transfer.dest_url,
+                rws=transfer.rws,
+            ),
         }
         job = {
             "v": 1,

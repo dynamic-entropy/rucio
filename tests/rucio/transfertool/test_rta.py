@@ -82,6 +82,7 @@ def _hop(
     md5: str = "A" * 32,
     strict_copy: bool = False,
     vo: str = "def",
+    did_scope: str = "mc23",
 ) -> DirectTransfer:
     """One hop whose source_url and dest_url are the given strings, unchanged."""
     src = src or _rse("SRC_DISK", "11111111111141118111111111111111")
@@ -91,7 +92,7 @@ def _hop(
         id_=request_id,
         request_type=RequestType.TRANSFER,
         rule_id=None,
-        scope=InternalScope("mc23", vo=vo),
+        scope=InternalScope(did_scope, vo=vo),
         name="EVNT.123._000001.pool.root.1",
         md5=md5,
         adler32=adler32,
@@ -147,15 +148,25 @@ def _config(lane_by_activity: Optional[str] = None) -> RTAConfig:
     )
 
 
-def _patch_tokens(monkeypatch: pytest.MonkeyPatch, *, fail_rse: Optional[str] = None) -> list[tuple[str, list[str], list[str]]]:
+def _patch_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_rse: Optional[str] = None,
+    wlcg: bool = False,
+) -> list[tuple[str, list[str], list[str], Optional[str]]]:
     """Replace audience, scope, and minting. Record the scopes that were requested."""
-    requested: list[tuple[str, list[str], list[str]]] = []
+    requested: list[tuple[str, list[str], list[str], Optional[str]]] = []
 
     def audience(rse_id: str) -> str:
         return "aud-" + rse_id[:8]
 
-    def scope(rse_id: str, scopes: list[str], extra_scopes: Optional[list[str]] = None) -> str:
-        requested.append((rse_id, list(scopes), list(extra_scopes or [])))
+    def scope(
+        rse_id: str,
+        scopes: list[str],
+        extra_scopes: Optional[list[str]] = None,
+        file_path: Optional[str] = None,
+    ) -> str:
+        requested.append((rse_id, list(scopes), list(extra_scopes or []), file_path))
         return "storage.read"
 
     def mint(audience: str, scope: str, use_cache: bool = True) -> Optional[str]:
@@ -163,9 +174,16 @@ def _patch_tokens(monkeypatch: pytest.MonkeyPatch, *, fail_rse: Optional[str] = 
             return None
         return "tok-" + audience
 
+    def attribute(rse_id: str, key: str, use_cache: bool = True) -> Optional[bool]:
+        del rse_id, use_cache
+        if key == "use_wlcg_audience":
+            return True if wlcg else None
+        return None
+
     monkeypatch.setattr("rucio.transfertool.rta.determine_audience_for_rse", audience)
     monkeypatch.setattr("rucio.transfertool.rta.determine_scope_for_rse", scope)
     monkeypatch.setattr("rucio.transfertool.rta.request_token", mint)
+    monkeypatch.setattr("rucio.transfertool.rta.get_rse_attribute", attribute)
     return requested
 
 
@@ -325,8 +343,10 @@ def test_submit_job_validates_and_keeps_pfns(
     dest_scopes = [call for call in scopes if call[0].startswith("2222")]
     assert source_scopes[0][1] == ["storage.read"]
     assert source_scopes[0][2] == ["offline_access"]
+    assert source_scopes[0][3] is None
     assert dest_scopes[0][1] == ["storage.modify", "storage.read"]
     assert dest_scopes[0][2] == ["offline_access"]
+    assert dest_scopes[0][3] is None
 
 
 def test_activity_lane_is_on_the_subject(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -363,6 +383,46 @@ def test_unsafe_subject_falls_back_and_does_not_mint(monkeypatch: pytest.MonkeyP
         tool.submit([_hop(dst=_rse("DST.DISK", "22222222222242228222222222222222"))], {})
     bus.publish_job.assert_not_called()
     assert scopes == []
+
+
+_CMS_SRC = "davs://cms-src.example:8443/store/mc/RunII/dataset/file.root"
+_CMS_DST = "davs://cms-dst.example:8443/store/mc/RunII/dataset/file.root"
+
+
+def test_submit_uses_cms_path_scopes_when_wlcg_audience(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CMS RSEs mint read and modify tokens against the file path, not the RSE prefix."""
+    scopes = _patch_tokens(monkeypatch, wlcg=True)
+    bus = MagicMock()
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    hop = _hop(src_url=_CMS_SRC, dst_url=_CMS_DST, did_scope="cms")
+    tool.submit([hop], {})
+    source_scopes = [call for call in scopes if call[0].startswith("1111")]
+    dest_scopes = [call for call in scopes if call[0].startswith("2222")]
+    assert source_scopes[0][1] == ["storage.read"]
+    assert source_scopes[0][3] == "/store"
+    assert dest_scopes[0][1] == ["storage.modify", "storage.read"]
+    assert dest_scopes[0][3] == "/store/mc/RunII/"
+
+
+def test_submit_falls_back_when_cms_path_cannot_be_derived(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A WLCG RSE whose URL has no store component keeps the RSE-level scopes."""
+    scopes = _patch_tokens(monkeypatch, wlcg=True)
+    bus = MagicMock()
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    tool.submit([_hop()], {})
+    assert all(call[3] is None for call in scopes)
+
+
+def test_submit_falls_back_when_path_helpers_are_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing CMS helpers leave the upstream RSE-level scope call unchanged."""
+    scopes = _patch_tokens(monkeypatch, wlcg=True)
+    monkeypatch.delattr("rucio.core.rse.get_read_scope_for_tokens")
+    monkeypatch.delattr("rucio.core.rse.get_modify_scope_for_tokens")
+    bus = MagicMock()
+    tool = RTATransfertool(external_host="rta://prod", bus=bus)
+    hop = _hop(src_url=_CMS_SRC, dst_url=_CMS_DST, did_scope="cms")
+    tool.submit([hop], {})
+    assert all(call[3] is None for call in scopes)
 
 
 def test_token_mint_failure_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:

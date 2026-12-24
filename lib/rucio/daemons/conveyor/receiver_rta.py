@@ -27,7 +27,9 @@ acked and is not stored as ``FAILED``.
 
 A second thread subscribes to ``rta.v1.token.<vo>`` in queue group
 ``rucio-token``. It recomputes audience and scope from the request row and
-mints a bearer token. The token is never logged.
+mints a bearer token. The token is never logged. An RSE with
+``use_wlcg_audience`` gets the WLCG audience and a CMS path scope; every
+other RSE keeps the upstream RSE-level audience and scopes.
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ from rucio.core.rse import determine_audience_for_rse, determine_scope_for_rse
 from rucio.daemons.common import HeartbeatHandler
 from rucio.db.sqla.constants import RequestState
 from rucio.db.sqla.session import transactional_session
-from rucio.transfertool.rta import RTATransferStatusReport, get_rta_bus
+from rucio.transfertool.rta import RTATransferStatusReport, get_rta_bus, path_scope_for_rta_token
 from rucio.transfertool.rta_bus import RTABusError, RTASchemaError, validate_token_request
 
 if TYPE_CHECKING:
@@ -286,6 +288,46 @@ def _mint(audience: str, scope: str, min_valid_s: int) -> tuple[bytes, str, bool
     return _token_ok(fresh, fresh_exp), "ok", True
 
 
+class _TokenRequestMeta:
+    """The slice of request metadata the CMS write helper reads."""
+
+    def __init__(self, scope: Any) -> None:
+        self.scope = scope
+
+
+def _token_rws(request: dict[str, Any]) -> _TokenRequestMeta | None:
+    """Return request metadata for path scopes, or None when the scope is missing."""
+    scope = request.get("scope")
+    if scope is None:
+        return None
+    return _TokenRequestMeta(scope)
+
+
+def _token_file_url(request: dict[str, Any], role: str, rse_id: str, request_id: str) -> str | None:
+    """
+    Return the PFN whose path a CMS token is bound to.
+
+    Destination refreshes use ``dest_url`` on the request. Source refreshes
+    look up the sources row for this RSE. A missing URL falls back to the
+    RSE-level scope.
+    """
+    if role == "destination":
+        dest_url = request.get("dest_url")
+        return dest_url if isinstance(dest_url, str) and dest_url else None
+    try:
+        sources = request_core.get_sources(request_id, rse_id)
+    except Exception:
+        LOGGER.debug("RTA token request %s could not load the source URL", request_id, exc_info=True)
+        return None
+    if not sources:
+        return None
+    for source in sources:
+        url = source.get("url") if isinstance(source, dict) else None
+        if isinstance(url, str) and url:
+            return url
+    return None
+
+
 def _answer_token_request(payload: bytes) -> tuple[bytes, str, str, bool]:
     """
     Build one token reply.
@@ -334,7 +376,22 @@ def _answer_token_request(payload: bytes) -> tuple[bytes, str, str, bool]:
     scopes = _SOURCE_SCOPES if role == "source" else _DESTINATION_SCOPES
     try:
         audience = determine_audience_for_rse(canonical)
-        scope = determine_scope_for_rse(canonical, scopes=scopes, extra_scopes=list(_EXTRA_SCOPES))
+        file_path = path_scope_for_rta_token(
+            canonical,
+            scopes,
+            _token_file_url(request, role, canonical, request_id),
+            _token_rws(request),
+            logger=LOGGER.log,
+        )
+        if file_path is None:
+            scope = determine_scope_for_rse(canonical, scopes=scopes, extra_scopes=list(_EXTRA_SCOPES))
+        else:
+            scope = determine_scope_for_rse(
+                canonical,
+                scopes=scopes,
+                extra_scopes=list(_EXTRA_SCOPES),
+                file_path=file_path,
+            )
         reply, outcome, bypass = _mint(audience, scope, min_valid)
     except Exception:
         LOGGER.warning("RTA token request %s could not be minted", request_id)
